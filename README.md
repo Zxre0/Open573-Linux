@@ -30,7 +30,7 @@ first hardware run so far. You pick one at install time.
 
 | Distro | Kernel | Kernel module | Userspace driver (`gc573d`) |
 | --- | --- | --- | --- |
-| CachyOS (x86_64) (EAC Kernel) | `7.3.7-2-cachyos-eac` | — | Tested on hardware: 1440p59.94 capture and HDMI audio |
+| CachyOS (x86_64) (EAC Kernel) | `7.3.7-2-cachyos-eac` | Cannot run: Epic's Easy Anti-Cheat requirements on this kernel rule out the out-of-tree module | Tested on hardware: 1440p59.94 capture and HDMI audio |
 | CachyOS (x86_64) | `7.3.7-2-cachyos` | Tested on hardware | Tested on hardware |
 | CachyOS (x86_64) | `7.2.6-1-cachyos` | Capture, OBS, ALSA and RGB tested on hardware | — |
 | CachyOS | `7.2.3-1-cachyos`, `6.18.52-1-cachyos-lts` | Compiles; not run on hardware | — |
@@ -38,7 +38,8 @@ first hardware run so far. You pick one at install time.
 | Ubuntu | CI headers | Compiles in GitHub Actions; not a hardware test | Builds and passes its hardware-independent tests in GitHub Actions |
 
 Newest kernels first; "—" means that driver has no recorded result on that
-kernel. The [userspace driver](#userspace-driver-optional) is optional.
+kernel. The [userspace driver](#userspace-driver-optional) is optional, except
+on the Easy Anti-Cheat kernel, where it is the only one of the two that runs.
 
 Other distributions and board revisions still need testing. Exact test
 package versions are in [docs/testing.md](docs/testing.md).
