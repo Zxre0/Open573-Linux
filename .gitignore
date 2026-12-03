@@ -2,6 +2,7 @@
 /reports/
 /.reference/
 /.build/
+/userspace/.build/
 /docs/bringup-history.md
 /docs/validation.md
 /docs/hardware-notes.md

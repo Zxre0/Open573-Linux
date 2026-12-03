@@ -7,8 +7,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y build-essential clang llvm linux-headers-generic python3
+      # The userspace driver additionally needs pkg-config and the PipeWire
+      # client headers; its test runner uses shellcheck when present.
+      - run: sudo apt-get update && sudo apt-get install -y build-essential clang llvm linux-headers-generic python3 pkg-config libpipewire-0.3-dev shellcheck
       - run: tools/test.sh
+      - name: Userspace driver (gc573d) build and tests
+        run: userspace/tools/test.sh
       - name: Compile against installed distribution headers
         run: |
           headers=$(find /usr/src -maxdepth 1 -type d -name 'linux-headers-*-generic' | sort -V | tail -1)

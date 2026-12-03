@@ -11,6 +11,12 @@ I/O harness is not evidence that HDMI video or sound actually works. Include
 kernel version, sanitized PCI IDs, test modes, observed frame/audio rates,
 DMA guard status and kernel errors in hardware reports.
 
+The optional userspace driver `gc573d` lives in `userspace/` (see
+`userspace/README.md`); run `userspace/tools/test.sh` for its build and tests.
+The register-protocol code in `driver/` is shared by both drivers: changes to
+it must keep the kernel-module build (`tools/build.sh`, `tools/test.sh`) and
+`userspace/tools/test.sh` passing.
+
 Never submit guessed DMA addresses. DMA addresses must come from the kernel
 DMA API; validate descriptor lengths, allocate before enabling, and stop/drain
 before freeing. Preserve the ability to stop a test and leave unrelated devices

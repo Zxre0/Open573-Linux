@@ -12,8 +12,16 @@ Native **1080p60 capture works in OBS**. The driver also exposes HDMI audio thro
 ALSA, RGB lighting controls, and live incoming resolution/frame-rate information.
 This project is not affiliated with or endorsed by AVerMedia or OpenAI.
 
+**Two drivers to choose from.** The default, described in this README, is the
+kernel module `gc573_native` (V4L2 + ALSA), the driver all hardware results
+here were measured with. The repository also contains an optional
+[userspace driver](#userspace-driver-optional), `gc573d`, which needs no
+kernel module and publishes the card as PipeWire sources; it has had one
+first hardware run so far. You pick one at install time.
+
 **Contents:** [Tested systems](#tested-systems) ·
-[What works](#what-works) · [Install](#install) · [Secure Boot](#secure-boot) ·
+[What works](#what-works) · [Install](#install) ·
+[Userspace driver (optional)](#userspace-driver-optional) · [Secure Boot](#secure-boot) ·
 [Using the card](#using-the-card) · [Capture modes](#capture-modes) ·
 [Manual install](#manual-install) · [Troubleshooting](#troubleshooting) ·
 [Uninstall](#uninstall) · [Development](#development)
@@ -81,13 +89,50 @@ already installed the dependencies yourself, or use another distro, run
 **After updating or editing the source, rerun `./install.sh --skip-deps`**;
 otherwise boot keeps loading the old copy. Check startup with
 `systemctl status gc573-native-system.service --no-pager`.
+To install the optional userspace driver instead, see
+[Userspace driver (optional)](#userspace-driver-optional).
+
+## Userspace driver (optional)
+
+`gc573d` is a userspace program that drives the card through the kernel's own
+`vfio-pci` driver and publishes video and HDMI audio as PipeWire sources. It
+uses the same register-protocol code as the kernel module (`driver/`), so no
+kernel module is built, signed or loaded. It lives in [`userspace/`](userspace)
+and is experimental: on 2026-12-02 it captured 1440p59.94 video and HDMI audio
+on the owner's card, but 120 Hz sources, long runs, OBS, service restarts,
+the `passthrough` mode and its extra `experimental-144hz` mode have not been
+checked with it yet.
+
+| | Kernel module (default) | Userspace driver `gc573d` |
+| --- | --- | --- |
+| How applications see the card | V4L2 video device and ALSA card | PipeWire video and audio sources only; applications that only read V4L2 do not see the card |
+| Kernel headers, module signing | Needs matching headers; with Secure Boot or lockdown, a [signing key](#secure-boot) | Not needed; works with Secure Boot and lockdown |
+| IOMMU | Not needed | Required (VT-d / AMD-Vi enabled) |
+| After a kernel update | The boot service rebuilds the module | Nothing to rebuild |
+| Hardware testing | The tested driver; results in this README and [docs/](docs/testing.md) | One first hardware run |
+| Mode with nothing saved | `capture` | `scaled` |
+| Version | 0.47.0 | 0.48.0 (`gc573d --version`) |
+
+Install it from the repository root, without sudo:
+
+```sh
+./install.sh --userspace        # or --userspace --skip-deps
+```
+
+Either installation replaces the other: `./install.sh --userspace` removes the
+kernel-module installation, and `./install.sh` removes `gc573d` and releases
+the card from vfio-pci. `./uninstall.sh` removes whichever is installed.
+Requirements, usage, modes, switching back and troubleshooting are in
+[userspace/README.md](userspace/README.md).
 
 ## Secure Boot
 
 With Secure Boot enabled, most distribution kernels only load modules signed by
 a trusted key. An unsigned module fails with `Key was rejected by service`.
 This is a one-time setup: once a key is enrolled, the boot service signs every
-module it builds, including rebuilds after kernel updates.
+module it builds, including rebuilds after kernel updates. The optional
+[userspace driver](#userspace-driver-optional) loads no module and needs none
+of this.
 
 **1. Check whether you need it.**
 
@@ -301,7 +346,8 @@ Close OBS, GC573 Preview and GC573 Control, then from the same checkout and acco
 This removes the boot/login services, the loaded module, helper and sudoers rule,
 app launchers, saved settings and generated build files. It keeps shared packages
 (OBS, GTK, headers), OBS configuration, recordings and the source checkout.
-Card registers are not reset.
+Card registers are not reset. If the userspace driver is installed instead,
+`./uninstall.sh` hands over to `userspace/uninstall.sh`, which removes it.
 
 ## Development
 
@@ -309,6 +355,7 @@ Card registers are not reset.
 ./tools/test.sh                         # fault-injection, Python and shell tests
 ./tools/build.sh 6.18.52-1-cachyos-lts  # build against another installed kernel
 v4l2-compliance -d /dev/video0          # close OBS first
+userspace/tools/test.sh                 # userspace driver: builds gc573d, runs its tests
 ```
 
 V4L2 compliance on 0.43.0: 48 passed, zero failures, zero warnings. See

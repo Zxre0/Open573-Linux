@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Installed by ./install.sh (tools/install-system.sh) as
+# /etc/systemd/system/gc573d.service; @USER@ and @UID@ are filled in there.
+[Unit]
+Description=GC573 HDMI capture driver (gc573d, userspace through vfio-pci)
+After=local-fs.target systemd-udev-trigger.service systemd-modules-load.service
+# A missing IOMMU or a foreign driver fails the same way every time: give up
+# after five tries instead of filling the journal.
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+# The daemon publishes to this user's PipeWire session and refuses root.
+User=@USER@
+# Before login PipeWire is not there yet; gc573d keeps retrying while RGB and
+# HDMI passthrough already work.
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+# Control socket, single-instance lock and the boot-scoped startup
+# checkpoint. Kept across restarts (the card keeps its state), gone at reboot.
+RuntimeDirectory=gc573
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+# VFIO counts the pinned DMA buffers against RLIMIT_MEMLOCK.
+LimitMEMLOCK=infinity
+LimitRTPRIO=20
+# "+": root, only for this root-owned script, to bind the card to vfio-pci
+# and hand its /dev/vfio group node to the user above.
+ExecStartPre=+/usr/local/lib/gc573/vfio-bind @USER@
+ExecStart=/usr/local/bin/gc573d
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=60s
+TimeoutStopSec=20s
+NoNewPrivileges=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

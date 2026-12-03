@@ -2,10 +2,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# The optional userspace driver (gc573d through vfio-pci, PipeWire sources;
+# no kernel module) has its own installer; see userspace/README.md.
+if [[ ${1:-} == --userspace ]]; then
+    shift
+    exec "$project/userspace/install.sh" "$@"
+fi
 case ${1:-} in
     --help|-h)
         echo "Usage: $0 [--skip-deps]"
+        echo "       $0 --userspace [--skip-deps]"
         echo 'Install dependencies, build the driver, install GC573 Control/Preview and enable boot startup.'
+        echo 'With --userspace, install the userspace driver (gc573d) instead of the kernel module;'
+        echo 'no kernel headers or module signing are needed. Either installation replaces the other.'
         echo 'Run as your normal desktop user. sudo is requested for system changes.'
         exit 0 ;;
     ''|--skip-deps) ;;
@@ -92,6 +101,13 @@ python3 "$project/tools/find-card.py"
 # Boot startup runs from a root-owned copy; no password-free sudo rule.
 # Older installations used a login unit and a password-free helper: retire both.
 "$project/tools/install-startup.sh" --remove
+# The userspace driver holds the card through vfio-pci: remove its service and
+# release the card before the module is started. Exit 3 only means that an
+# old module stays loaded, which the boot service below handles.
+if [[ -e /etc/systemd/system/gc573d.service || -e /usr/local/bin/gc573d ]]; then
+    echo 'Replacing the userspace driver (gc573d) with the kernel module.'
+    sudo "$project/userspace/tools/remove-system.sh" || [[ $? == 3 ]]
+fi
 sudo "$project/tools/install-system-boot.sh"
 if [[ -e /usr/local/sbin/gc573-codex-probe || -e /etc/sudoers.d/gc573-codex ]]; then
     sudo "$project/tools/enable-unattended-probes.sh" --remove

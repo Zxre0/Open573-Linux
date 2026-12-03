@@ -394,9 +394,48 @@ class InstallationTest(unittest.TestCase):
         subprocess.run([script], env=self.env, capture_output=True, check=True)
         self.assertNotIn('mokutil', self.calls.read_text())
 
-    def test_uninstall_restores_wireplumber_when_second_unload_fails(self):
+    def test_userspace_option_runs_the_userspace_installer(self):
+        script = self.installer()
+        self.put(self.project / 'userspace/install.sh', '#!/bin/bash\necho "userspace install $*" >> "$CALLS"\n', True)
+        result = subprocess.run([script, '--userspace', '--skip-deps'], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text(), 'userspace install --skip-deps\n')
+
+    def test_module_install_first_removes_the_userspace_driver(self):
+        script = self.installer()
+        remover = self.put(self.project / 'userspace/tools/remove-system.sh',
+                           '#!/bin/bash\necho "userspace remove" >> "$CALLS"\nexit "${REMOVE_EXIT:-0}"\n', True)
+        self.put(self.root / 'etc/systemd/system/gc573d.service', '')
+        # Exit 3 (an old module stays loaded) does not stop the installation.
+        for status in ('0', '3'):
+            result = subprocess.run([script, '--skip-deps'], env=dict(self.env, REMOVE_EXIT=status),
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = self.calls.read_text()
+            self.assertIn('sudo ' + str(remover), calls)
+            self.assertLess(calls.index('build.sh'), calls.index('userspace remove'))
+            self.assertLess(calls.index('userspace remove'), calls.index('install-system-boot.sh'))
+            self.calls.unlink()
+        result = subprocess.run([script, '--skip-deps'], env=dict(self.env, REMOVE_EXIT='1'), capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('install-system-boot.sh', self.calls.read_text())
+
+    def uninstaller(self):
         source = (PROJECT / 'uninstall.sh').read_text().replace('$EUID -ne 0', '1 -eq 1')
-        script = self.put(self.project / 'uninstall.sh', source, True)
+        for prefix in ('/usr/local/', '/etc/'):
+            source = source.replace(prefix, str(self.root) + prefix)
+        return self.put(self.project / 'uninstall.sh', source, True)
+
+    def test_uninstall_hands_a_userspace_installation_to_its_uninstaller(self):
+        script = self.uninstaller()
+        self.put(self.project / 'userspace/uninstall.sh', '#!/bin/bash\necho "userspace uninstall $*" >> "$CALLS"\n', True)
+        self.put(self.root / 'usr/local/bin/gc573d', '')
+        result = subprocess.run([script, '--keep-settings'], env=self.env, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text(), 'userspace uninstall --keep-settings\n')
+
+    def test_uninstall_restores_wireplumber_when_second_unload_fails(self):
+        script = self.uninstaller()
         self.put(self.project / 'tools/install-startup.sh', '#!/bin/bash\nexit 0\n', True)
         self.fake('sudo', 'echo "sudo $*" >> "$CALLS"\nexit 3\n')
         self.fake('systemctl', 'echo "systemctl $*" >> "$CALLS"\n')

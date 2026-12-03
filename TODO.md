@@ -3,6 +3,9 @@
 Current driver: 0.47.0. Hardware validation and implementation are tracked
 separately; an unchecked item has not been demonstrated complete.
 
+Open items of the optional userspace driver `gc573d` are tracked in
+[userspace/TODO.md](userspace/TODO.md).
+
 - [x] Deliver live native OBS video: 1920×1080 at 60 fps verified.
 - [x] Implement RGB control: original generated rainbow, solid color, off,
   brightness, reset restoration, and read-only keepalive. Controls pass while
