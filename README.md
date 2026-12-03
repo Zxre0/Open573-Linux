@@ -30,7 +30,7 @@ first hardware run so far. You pick one at install time.
 
 | Distro | Kernel | Kernel module | Userspace driver (`gc573d`) |
 | --- | --- | --- | --- |
-| CachyOS (x86_64) (Easy Anti-Cheat Kernel) | `7.3.7-2-cachyos-eac` | — | Tested on hardware: 1440p59.94 capture and HDMI audio |
+| CachyOS (x86_64) (EAC Kernel) | `7.3.7-2-cachyos-eac` | — | Tested on hardware: 1440p59.94 capture and HDMI audio |
 | CachyOS (x86_64) | `7.3.7-2-cachyos` | Tested on hardware | Tested on hardware |
 | CachyOS (x86_64) | `7.2.6-1-cachyos` | Capture, OBS, ALSA and RGB tested on hardware | — |
 | CachyOS | `7.2.3-1-cachyos`, `6.18.52-1-cachyos-lts` | Compiles; not run on hardware | — |
