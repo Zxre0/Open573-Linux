@@ -17,8 +17,9 @@ only with a bridge on `pcieport`):
   2560×1440 from a 1440p59.94 source.
 - `pw-record` recorded HDMI audio from `gc573_audio`.
 
-Not yet checked with `gc573d`: 120 Hz sources, long runs, OBS, service
-restarts, and the `passthrough` and `experimental-144hz` modes. Two later
+The owner has since tested a 120 Hz source. Not yet checked with `gc573d`:
+long runs, OBS, service restarts, and the `passthrough` and
+`experimental-144hz` modes. Two later
 changes (start in `scaled` when no mode is saved; 2560×1440 offered only in the
 scaled profiles) pass the tests below but have not been run on the card yet.
 The rest of the [first hardware run checklist](#first-hardware-run-checklist)

@@ -38,8 +38,8 @@ loaded once, directly in scaled mode: the checked startup runs to phase 6,
 then the HDMI worker finishes setup in the background whenever the source
 turns on.
 
-The `passthrough`, `experimental-144hz` and 120 Hz paths have not been run
-with `gc573d` yet.
+A 120 Hz source has been tested with `gc573d` by the owner; the `passthrough`
+and `experimental-144hz` paths have not been run with it yet.
 
 ## GC573 Preview and other PipeWire consumers
 

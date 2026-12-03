@@ -21,9 +21,9 @@ installation are its own.
 > ran on the owner's card (CachyOS, kernel `7.3.7-2-cachyos-eac`): the service
 > started, a 1080p59.94 input was detected in `capture` mode, and after
 > `gc573d mode scaled` GStreamer captured 120 frames at 2560×1440 from a
-> 1440p59.94 source and `pw-record` recorded HDMI audio. Not yet checked with
-> `gc573d`: 120 Hz sources, long runs, OBS, service restarts, and the
-> `passthrough` and `experimental-144hz` modes. Two later changes (start in
+> 1440p59.94 source and `pw-record` recorded HDMI audio. The owner has since
+> tested a 120 Hz source. Not yet checked with `gc573d`: long runs, OBS,
+> service restarts, and the `passthrough` and `experimental-144hz` modes. Two later changes (start in
 > `scaled` when no mode is saved; 2560×1440 offered only in the scaled
 > profiles) pass the tests but have not been run on the card yet. The other
 > hardware results of this project were measured with the kernel module (see
@@ -46,7 +46,7 @@ contains `install.sh`), unless stated otherwise.
 
 | Distro | Kernel | Result |
 | --- | --- | --- |
-| CachyOS (x86_64) (Easy Anti-Cheat Kernel) | `7.3.7-2-cachyos-eac` | `gc573d` 0.48.0: first hardware run (1440p59.94 capture and audio in `scaled` mode); see the status note above |
+| CachyOS (x86_64) (EAC Kernel) | `7.3.7-2-cachyos-eac` | `gc573d` 0.48.0: 1440p capture at 59.94 Hz and 120 Hz and HDMI audio in `scaled` mode; the kernel module cannot run here (signed modules only); see the status note above |
 | CachyOS (x86_64) | `7.3.7-2-cachyos` | `gc573d` tested on hardware by the owner |
 | Ubuntu 24.04 | CI | Builds `gc573d` and runs its hardware-independent tests in GitHub Actions |
 

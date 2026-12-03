@@ -30,7 +30,7 @@ first hardware run so far. You pick one at install time.
 
 | Distro | Kernel | Kernel module | Userspace driver (`gc573d`) |
 | --- | --- | --- | --- |
-| CachyOS (x86_64) (EAC Kernel) | `7.3.7-2-cachyos-eac` | Cannot run: Epic's Easy Anti-Cheat requirements on this kernel rule out the out-of-tree module | Tested on hardware: 1440p59.94 capture and HDMI audio |
+| CachyOS (x86_64) (EAC Kernel) | `7.3.7-2-cachyos-eac` | Cannot run: this kernel only loads signed modules, which Epic's Easy Anti-Cheat requires | Tested on hardware: 1440p capture at 59.94 Hz and 120 Hz, HDMI audio |
 | CachyOS (x86_64) | `7.3.7-2-cachyos` | Tested on hardware | Tested on hardware |
 | CachyOS (x86_64) | `7.2.6-1-cachyos` | Capture, OBS, ALSA and RGB tested on hardware | — |
 | CachyOS | `7.2.3-1-cachyos`, `6.18.52-1-cachyos-lts` | Compiles; not run on hardware | — |
@@ -105,9 +105,9 @@ To install the optional userspace driver instead, see
 uses the same register-protocol code as the kernel module (`driver/`), so no
 kernel module is built, signed or loaded. It lives in [`userspace/`](userspace)
 and is experimental: on 2026-12-02 it captured 1440p59.94 video and HDMI audio
-on the owner's card, but 120 Hz sources, long runs, OBS, service restarts,
-the `passthrough` mode and its extra `experimental-144hz` mode have not been
-checked with it yet.
+on the owner's card, and the owner has since tested it with a 120 Hz source,
+but long runs, OBS, service restarts, the `passthrough` mode and its extra
+`experimental-144hz` mode have not been checked with it yet.
 
 | | Kernel module (default) | Userspace driver `gc573d` |
 | --- | --- | --- |

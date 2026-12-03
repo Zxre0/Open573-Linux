@@ -33,9 +33,10 @@ first run on the card and nothing more** (see
   service started, 1080p59.94 input detected in `capture` mode; after
   `gc573d mode scaled`, 120 frames at 2560×1440 from a 1440p59.94 source
   through GStreamer, and HDMI audio recorded with `pw-record`.
+- [x] 120 Hz source, tested by the owner.
 - [ ] Rest of the [first hardware run checklist](docs/testing.md#first-hardware-run-checklist):
-  120 Hz sources, long runs, OBS, service restarts, reboot, the `passthrough`
-  and `experimental-144hz` modes, RGB during capture, uninstall.
+  long runs, OBS, service restarts, reboot, the `passthrough` and
+  `experimental-144hz` modes, RGB during capture, uninstall.
 - [ ] Run on the card: start in `scaled` with no saved mode, and 2560×1440
   offered only in the scaled profiles. Both pass the tests only.
 - [ ] Find out whether vfio-pci resets the card when the device is opened or
