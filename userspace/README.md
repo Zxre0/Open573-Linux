@@ -47,6 +47,7 @@ contains `install.sh`), unless stated otherwise.
 | Distro | Kernel | Result |
 | --- | --- | --- |
 | CachyOS (x86_64) | `7.3.7-2-cachyos-eac` | `gc573d` 0.48.0: first hardware run (1440p59.94 capture and audio in `scaled` mode); see the status note above |
+| CachyOS (x86_64) | `7.3.7-2-cachyos` | `gc573d` tested on hardware by the owner |
 | Ubuntu 24.04 | CI | Builds `gc573d` and runs its hardware-independent tests in GitHub Actions |
 
 Results for the kernel module are in the main README's

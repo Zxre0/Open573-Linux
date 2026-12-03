@@ -31,6 +31,8 @@ first hardware run so far. You pick one at install time.
 | Distro | Kernel | Result |
 | --- | --- | --- |
 | CachyOS (x86_64) | `7.2.6-1-cachyos` | Capture, OBS, ALSA and RGB tested on hardware |
+| CachyOS (x86_64) | `7.3.7-2-cachyos` | Kernel module and the [userspace driver](#userspace-driver-optional) (`gc573d`) both tested on hardware by the owner |
+| CachyOS (x86_64) | `7.3.7-2-cachyos-eac` | Userspace driver (`gc573d` 0.48.0): 1440p59.94 capture and HDMI audio tested on hardware |
 | CachyOS | `7.2.3-1-cachyos`, `6.18.52-1-cachyos-lts` | Compiles; not run on hardware |
 | Fedora 44 (x86_64) | `7.2.11-200.fc44.x86_64` | Works, using the [manual install](#manual-install) |
 | Ubuntu | CI headers | Compiles in GitHub Actions; not a hardware test |
