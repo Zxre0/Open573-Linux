@@ -1,28 +1,16 @@
 # Capture modes and passthrough
 
-Modes are switched through the running driver, without sudo: in GC573
-Control, with `gc573d mode NAME`, or with `python3 tools/set-mode.py NAME`
-(which also follows HDMI setup for up to 30 seconds afterwards). NAME is
-`capture`, `scaled`, `passthrough` or `experimental-144hz`. The driver saves an
-accepted mode in `~/.config/gc573-control/mode` and starts in it next time.
-Applications may keep the PipeWire nodes open while the mode changes; the
-video node offers the sizes the new mode allows. See the
+All modes are switched with `tools/set-mode.py` (close OBS and GC573 Preview
+first); the choice is saved for the boot service. See the
 [README summary](../README.md#capture-modes). Version-by-version test evidence
 is in [testing.md](testing.md).
 
-**All hardware results on this page were measured with the kernel-module
-driver (0.42–0.47)**, which exposed V4L2/ALSA devices. The 0.48.0 userspace
-driver uses the same register sequences but has not yet run on the card; see
-the [README status](../README.md#known-risks-of-the-userspace-driver).
-
 ## GC573 Preview details
 
-Open **GC573 Preview** from your application menu. It displays the
-`gc573_video` PipeWire node in a normal window (through `pipewiresrc`) and
-plays the `gc573_audio` node through your desktop's default output (through
-`pulsesrc`/`pulsesink`). The video node has one negotiated format at a time:
-if another application such as OBS is already reading it, the preview uses
-the size and rate that application chose. The preview offers Pause/Resume, sound/volume controls,
+Open **GC573 Preview** from your application menu. It displays the native capture
+stream in a normal window and plays stereo console audio through your desktop's
+default output. Close OBS first: the preview and OBS cannot own the capture
+stream simultaneously. The preview offers Pause/Resume, sound/volume controls,
 fullscreen (F11; Escape to leave), and automatic recovery when a supported input
 returns. It keeps only the newest video frame to avoid a growing preview delay.
 This is a capture preview; play on HDMI OUT for the lowest latency.
@@ -31,11 +19,10 @@ For an existing installation, install the additional dependencies and launchers:
 
 ```sh
 # Arch / CachyOS
-sudo pacman -S --needed gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire
+sudo pacman -S --needed gstreamer gst-plugins-base gst-plugins-good
 # Debian / Ubuntu alternative:
 # sudo apt-get install gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
-#   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pulseaudio \
-#   gstreamer1.0-pipewire
+#   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-alsa
 ./tools/install-app.sh
 python3 tools/set-mode.py capture  # if passthrough-only mode was enabled
 ~/.local/bin/gc573-preview
@@ -60,8 +47,8 @@ capture frame-rate limit. Passthrough-only mode does not provide host capture.
 
 _Experimental, added in 0.46.1._
 
-On PCIe Gen2 ×4, the driver offers **2560×1440 at up to 120 fps** on the
-`gc573_video` PipeWire node (the kernel module offered it as V4L2 BGR24). It uses the existing combined HDMI profile
+On PCIe Gen2 ×4, the driver now exposes **2560×1440 BGR24 at up to 120 fps**
+to OBS and other V4L2 applications. It uses the existing combined HDMI profile
 (`scaled` in the startup settings). Selecting native 1440p bypasses the FPGA
 scaler; selecting 1080p or 720p still enables downscaling as before. HDMI OUT
 keeps the source timing in either case.
@@ -72,16 +59,16 @@ Set the combined profile once, then open your capture application:
 python3 tools/set-mode.py scaled
 ```
 
-In OBS, choose the **Video Capture Device (PipeWire)** source for the GC573,
-**2560×1440** and **120 fps** (untested with `gc573d`). Requests between 60
-and 120 fps fall back to 60 fps. OBS's project/output frame rate is a separate
+In OBS, choose the GC573 Video Capture Device (V4L2), **2560×1440**, **BGR3/BGR24**,
+and **120 fps** (or 119.88 fps). Requests between 60 and 120 fps fall back to
+60 fps. OBS's project/output frame rate is a separate
 setting. For Preview, launch `gc573-preview`: it automatically selects native
 1440p120 when the input and PCIe connection support it. To keep the lighter
 1080p60 preview for Discord, use `gc573-preview --limit-1080p`.
 
 The source must actually output 1440p120 RGB8 SDR with HDCP disabled. A 60 Hz
 source produces 60 captured frames per second even when the capture limit is
-120. A monitor refresh rate or an offered format alone does not verify capture
+120. A monitor refresh rate or a V4L2 format listing alone does not verify capture
 throughput. Native 1440p60 frame delivery, a full-resolution image, audio, reopening and
 1080p/720p fallback are verified on the test PC. Version 0.46.0 still delivered
 60 fps from a 120 Hz input because the FPGA capture timer retained its reset
@@ -110,8 +97,7 @@ capture, YUV output and HDR remain unsupported. The previously verified
 _Experimental, added in 0.45.3._
 
 The new `scaled` mode keeps HDMI OUT at the console's input timing while the
-FPGA scales the capture image to 1080p (or 720p when an application asks
-for it). Capture
+FPGA scales the capture image to 1080p (or 720p when requested by V4L2). Capture
 requests are paced before DMA, so unwanted source frames are not transferred
 over PCIe. At 1080p60 BGR24 the video payload is about 373 MB/s; scaling happens
 on the card, rather than receiving full-resolution 1440p120 on the host.
@@ -149,14 +135,14 @@ python3 tools/set-mode.py scaled
 ~/.local/bin/gc573-preview
 ```
 
-The driver saves the selection for its next start. On a cold card the
-driver loads **once, directly in scaled mode**: it runs the checked startup up
-to phase 6, then its HDMI worker finishes setup in the background whenever
-the source turns on and enables the combined profile without another load
-(introduced in 0.47.0). Capture apps such as GC573 Preview or OBS can stay
-open while the console is off. Switching from an already loaded capture
-profile waits until HDMI is up and then loads the scaled profile once; the
-PipeWire nodes stay published across that switch. Repeated
+The selection is saved for the installed boot service. Since 0.47.0 a cold
+boot loads the driver **once, directly in scaled mode**: the boot service runs
+the checked startup up to phase 6, then the module finishes HDMI setup in the
+background whenever the source turns on and enables the combined profile
+without a reload. Capture apps such as GC573 Preview or OBS can stay open
+while the console is off. (Before 0.47.0 the driver loaded in capture mode and
+reloaded once HDMI was ready, which an open capture app blocked.) Switching
+from an already loaded capture driver still reloads once HDMI is up. Repeated
 60↔120 changes and physical hotplug in this mode still need broader hardware
 validation. Use `python3 tools/set-mode.py capture` to return to
 the conservative 1080p source profile.
@@ -183,18 +169,19 @@ HDMI 2.0 limits. It enables SCDC scrambling and the high-speed clock ratio above
 340 MHz. Passthrough bypasses host capture, so PCIe ×2 does not impose the
 1080p capture limit on HDMI OUT.
 
-**Host video and audio capture are disabled in this mode**, including when the
+**OBS video and ALSA capture are disabled in this mode**, including when the
 source sends 1080p. Use the experimental `scaled` mode above when host capture
-is needed. RGB controls remain available. Run as your normal desktop user
-after installation (no sudo):
+is needed. RGB controls remain available. Close OBS and other capture applications, then run
+as your normal desktop user after installation (sudo is requested to reload the driver):
 
 ```sh
 python3 tools/set-mode.py passthrough
 ```
 
-The driver switches the card and saves the mode for its next start. HDMI
-negotiation continues in the background. To restore the normal 1080p60
-video/audio mode and its saved preference:
+This builds/loads the driver and saves the mode for the installed boot/login
+service. It briefly stops and restores WirePlumber when necessary to release
+the ALSA device. HDMI negotiation continues in the background. To restore the
+normal 1080p60 OBS video/audio mode and its boot preference:
 
 ```sh
 python3 tools/set-mode.py capture
@@ -223,34 +210,23 @@ error, inspect diagnostics before retrying; failed hardware writes are not repla
 
 ## Opt-in input-only 1440p144 with capture capped at 60 fps
 
-The `experimental-144hz` mode is an explicit, **default-off** input-only
-profile. It loads scaled capture (`scaled_capture=1`,
-`capture_experimental_144hz=1` in the status), but **does not require
+`experimental_144hz=1` is an explicit, **default-off** input-only profile.
+It requires `scaled_capture=1` and `capture_video=1`, but **does not require
 anything connected to HDMI OUT**. This is intended for a PC desktop mirrored
 to the capture card at 2560x1440 around 144 Hz. Capture remains paced at **at
 most 60 fps**, even when an application requests 120 or 144 fps.
 
-It needs a cold card: the driver accepts it only when no other capture
-profile is loaded and the checked startup can hand off at phase 6.
+For an authorized temporary test on a cold, unbound card:
 
-```sh
-gc573d mode experimental-144hz
+```bash
+sudo python3 ./tools/start-capture.py --experimental-144hz 0000:04:00.0
 ```
 
-Because the service starts in the saved mode at boot, a card running another
-mode refuses this request (and the refused mode is not saved). On a fresh
-boot it is accepted only if the service started in this mode. One way to get
-there, not yet tried with `gc573d`: write `experimental-144hz` into
-`~/.config/gc573-control/mode` and reboot.
-
-The checked cold prefix hands off at phase6; the worker finishes the
-resident-EDID/internal-link initialization through phase13, then uses the
-bounded TX1/receiver/FPGA profile rather than the restricted legacy phase14
-output. A card started past phase 6, or one with a different capture profile
-loaded, is refused. Interrupted writing phases remain stopped. Unlike the
-kernel-module tooling, `gc573d` saves this mode like the others when it is
-accepted, so the next start also uses it; switch back with
-`gc573d mode capture` (or `scaled`).
+Use the actual GC573 BDF. The checked cold prefix hands off at phase6; the
+worker finishes the resident-EDID/internal-link initialization through
+phase13, then uses the bounded TX1/receiver/FPGA profile rather than the
+restricted legacy phase14 output. Interrupted writing phases remain stopped.
+This option is not added to installation, automatic startup or saved modes.
 
 The resident input EDID is retained, not replaced with a connected monitor's
 EDID or a forced 1080p profile. Source display/mirroring settings are not
@@ -264,7 +240,7 @@ Without the opt-in, legacy input/capture/passthrough behavior is unchanged.
 The explicit input profile reuses the existing dual-TTL/DDR register sequence;
 it does not introduce new register programming tables.
 
-A bounded hardware test with the kernel module on CachyOS kernel `7.2.11-1-cachyos` verified
+A bounded native hardware test on CachyOS kernel `7.2.11-1-cachyos` verified
 mirrored 2560x1440 input at 143.897 Hz with HDMI OUT unconnected. OBS 32.2.2
 captured 1920x1080 BGR24 at 60 fps: 301 encoded frames over about 5.017 seconds,
 321 returned capture frames/interrupts, and a visually checked useful desktop
@@ -273,13 +249,13 @@ samples. Module unload, unbound PCI state, enable zero and busmaster off were
 read back after capture. Tested code commit: `d6c7903`.
 
 This is not a long-duration, source-mode-transition, native 1440p60-output or
-HDMI-OUT proof. The opt-in remains experimental and is never selected unless
-you choose it. Private desktop footage is not included in the repo.
+HDMI-OUT proof. The opt-in remains experimental and is not installed or
+enabled automatically. Private desktop footage is not included in the repo.
 
 ## Passthrough and latency
 
 Connect the gaming display to the card's **HDMI OUT** when testing physical
-passthrough. An OBS or GC573 Preview picture goes through capture, PCIe, PipeWire, application processing
+passthrough. An OBS preview goes through capture, PCIe, application processing
 and display presentation; its delay does not establish HDMI passthrough delay.
 
 Version 0.42.0 adds startup for splitter TX2, the external output

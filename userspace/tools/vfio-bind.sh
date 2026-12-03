@@ -100,7 +100,7 @@ bind() {
     case $driver in
         ''|vfio-pci) ;;
         gc573_native)
-            fail "$bdf is still driven by the old gc573_native kernel module. Rerun ./install.sh (it unloads the module), or reboot; if it loads again at boot, remove the module from /lib/modules." ;;
+            fail "$bdf is still driven by the old gc573_native kernel module. Rerun ./install.sh --userspace (it unloads the module), or reboot; if it loads again at boot, remove the module from /lib/modules." ;;
         *)
             fail "$bdf is bound to the $driver driver. Unload or uninstall that driver first; gc573d never unbinds another driver itself." ;;
     esac

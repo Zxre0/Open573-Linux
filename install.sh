@@ -2,10 +2,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# The optional userspace driver (gc573d through vfio-pci, PipeWire sources;
+# no kernel module) has its own installer; see userspace/README.md.
+if [[ ${1:-} == --userspace ]]; then
+    shift
+    exec "$project/userspace/install.sh" "$@"
+fi
 case ${1:-} in
     --help|-h)
         echo "Usage: $0 [--skip-deps]"
-        echo 'Install dependencies, build gc573d, install GC573 Control/Preview and start the gc573d service.'
+        echo "       $0 --userspace [--skip-deps]"
+        echo 'Install dependencies, build the driver, install GC573 Control/Preview and enable boot startup.'
+        echo 'With --userspace, install the userspace driver (gc573d) instead of the kernel module;'
+        echo 'no kernel headers or module signing are needed. Either installation replaces the other.'
         echo 'Run as your normal desktop user. sudo is requested for system changes.'
         exit 0 ;;
     ''|--skip-deps) ;;
@@ -18,23 +27,52 @@ command -v sudo >/dev/null || { echo 'Install sudo and grant your account admini
 [[ -d /run/systemd/system ]] || { echo 'Automatic installation requires a running systemd system.' >&2; exit 1; }
 trap 'echo "Installation did not finish. Correct the error and rerun ./install.sh; ./uninstall.sh removes a partial installation." >&2' ERR
 
-# gc573d needs a C compiler, make, pkg-config and libpipewire-0.3 headers;
-# GC573 Preview needs GTK 4 and GStreamer with the PipeWire source element.
-# No kernel headers or module signing: the card is driven through vfio-pci.
 if [[ ${1:-} != --skip-deps ]]; then
+    kernel=$(uname -r)
     if command -v pacman >/dev/null; then
-        sudo pacman -S --needed base-devel git libpipewire python python-gobject gtk4 \
-            gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire kmod sudo obs-studio
+        packages=(base-devel git clang llvm python python-gobject gtk4 gstreamer gst-plugins-base gst-plugins-good kmod sudo util-linux v4l-utils alsa-utils obs-studio)
+        if [[ -r /lib/modules/$kernel/pkgbase ]]; then
+            read -r pkgbase < "/lib/modules/$kernel/pkgbase"
+            [[ $pkgbase =~ ^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$ ]] || { echo 'Invalid kernel package name.' >&2; exit 1; }
+            packages+=("$pkgbase-headers")
+        elif [[ ! -f /lib/modules/$kernel/build/Makefile ]]; then
+            echo 'Cannot identify your kernel package. Install its matching headers, then use --skip-deps.' >&2
+            exit 1
+        fi
+        sudo pacman -S --needed "${packages[@]}"
     elif command -v apt-get >/dev/null; then
         sudo apt-get update
-        sudo apt-get install build-essential pkg-config git libpipewire-0.3-dev python3 python3-gi \
-            gir1.2-gtk-4.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
-            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pulseaudio \
-            gstreamer1.0-pipewire kmod sudo obs-studio
+        sudo apt-get install build-essential git clang llvm python3 python3-gi gir1.2-gtk-4.0 \
+            gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-alsa \
+            kmod sudo util-linux v4l-utils alsa-utils obs-studio "linux-headers-$kernel"
     elif command -v dnf >/dev/null; then
-        sudo dnf install gcc make pkgconf-pkg-config git pipewire-devel python3 python3-gobject gtk4 \
-            gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer \
-            kmod sudo obs-studio
+        packages=(gcc make git clang llvm elfutils-libelf-devel openssl-devel python3 python3-gobject gtk4
+                  gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good
+                  kmod sudo util-linux v4l-utils alsa-utils obs-studio)
+        if [[ ! -f /lib/modules/$kernel/build/Makefile ]]; then
+            # Variant kernels such as 7.2.11-200.fc44.x86_64+debug ship kernel-debug-devel.
+            if [[ $kernel == *+* ]]; then
+                packages+=("kernel-${kernel##*+}-devel-${kernel%+*}")
+            else
+                packages+=("kernel-devel-$kernel")
+            fi
+        fi
+        # Secure Boot only loads signed modules; the boot service signs with the
+        # akmods key (tools/prepare-module.sh), so create and enroll one if missing.
+        lockdown=$(cat /sys/kernel/security/lockdown 2>/dev/null || true)
+        if [[ ! -e /etc/pki/akmods/certs/public_key.der &&
+              ( $(cat /sys/module/module/parameters/sig_enforce 2>/dev/null) == Y ||
+                $lockdown == *'[integrity]'* || $lockdown == *'[confidentiality]'* ) ]]; then
+            packages+=(akmods mokutil)
+            enroll=1
+        fi
+        sudo dnf install "${packages[@]}"
+        if [[ -n ${enroll:-} ]]; then
+            sudo kmodgenca -a
+            echo 'Secure Boot: choose a one-time password; you enter it once in the blue MOK screen on the next boot.'
+            sudo mokutil --import /etc/pki/akmods/certs/public_key.der
+        fi
     else
         echo 'Automatic dependencies support Arch/CachyOS, Debian/Ubuntu and Fedora.' >&2
         echo 'Install the README dependencies for your distro, then run ./install.sh --skip-deps.' >&2
@@ -43,9 +81,6 @@ if [[ ${1:-} != --skip-deps ]]; then
 fi
 
 # Validate everything we can before any system change or enabling startup.
-pkg-config --exists libpipewire-0.3 || {
-    echo 'The libpipewire-0.3 development files are missing (see the README dependencies).' >&2; exit 1;
-}
 python3 -c "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk"
 python3 - <<'PY'
 import gi
@@ -54,50 +89,40 @@ gi.require_version('GstApp', '1.0')
 gi.require_version('GstVideo', '1.0')
 from gi.repository import Gst
 Gst.init(None)
-missing = [name for name in ('pipewiresrc', 'appsink', 'pulsesrc', 'pulsesink',
+missing = [name for name in ('v4l2src', 'appsink', 'alsasrc', 'pulsesink',
                              'audioconvert', 'audioresample', 'volume')
            if not Gst.ElementFactory.find(name)]
 if missing:
     raise SystemExit('Missing preview plugins: ' + ', '.join(missing))
 PY
 python3 "$project/tools/find-card.py"
-# Built as you; only the finished binary is copied to /usr/local as root.
-make -C "$project"
-# Kernel-module era login startup lives in this account; the system part is
-# retired by install-system.sh. Saved settings in ~/.config/gc573-control stay.
-python3 "$project/tools/remove-user.py" --legacy
+"$project/tools/build.sh"
 "$project/tools/install-app.sh"
-status=0
-sudo "$project/tools/install-system.sh" || status=$?
-case $status in
-    0) ;;
-    3)
-        printf '\nInstallation complete, but the old gc573_native kernel module is still loaded.\n'
-        printf 'Reboot; gc573d.service then starts the card automatically.\n'
-        exit 0 ;;
-    *) exit "$status" ;;
-esac
-
-started=0
-if sudo systemctl restart gc573d.service; then
-    started=1
+# Boot startup runs from a root-owned copy; no password-free sudo rule.
+# Older installations used a login unit and a password-free helper: retire both.
+"$project/tools/install-startup.sh" --remove
+# The userspace driver holds the card through vfio-pci: remove its service and
+# release the card before the module is started. Exit 3 only means that an
+# old module stays loaded, which the boot service below handles.
+if [[ -e /etc/systemd/system/gc573d.service || -e /usr/local/bin/gc573d ]]; then
+    echo 'Replacing the userspace driver (gc573d) with the kernel module.'
+    sudo "$project/userspace/tools/remove-system.sh" || [[ $? == 3 ]]
 fi
-echo
-systemctl status gc573d.service --no-pager || true
-echo
-echo 'Readiness check (as the service runs it):'
-sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -un)" \
-    -p LimitMEMLOCK=infinity /usr/local/bin/gc573d --check || started=0
-if [[ $started == 0 ]]; then
-    printf '\ngc573d did not start cleanly; fix the problems above, then run:\n'
-    printf '  sudo systemctl restart gc573d.service\n'
-    printf 'Logs: journalctl -u gc573d.service -b --no-pager\n'
-    exit 1
+sudo "$project/tools/install-system-boot.sh"
+if [[ -e /usr/local/sbin/gc573-codex-probe || -e /etc/sudoers.d/gc573-codex ]]; then
+    sudo "$project/tools/enable-unattended-probes.sh" --remove
 fi
-printf '\nInstallation complete; gc573d.service is running and starts at every boot.\n'
-printf 'RGB and HDMI passthrough work without a desktop session; video and audio appear in PipeWire after you log in.\n'
+if [[ -n ${enroll:-} ]]; then
+    # The module is signed with a key the firmware does not trust until reboot.
+    printf '\nInstallation complete. Reboot now and choose "Enroll MOK" in the blue screen,\n'
+    printf 'then enter the password you just chose; the driver loads automatically afterwards.\n'
+else
+    sudo systemctl start --no-block gc573-native-system.service
+    printf '\nInstallation complete; boot startup has been queued.\n'
+fi
+printf 'The driver and RGB controls load without HDMI input; capture starts when a supported source is ready.\n'
 printf 'Open GC573 Control from your application menu. Connect an active 1080p60 RGB8 SDR HDMI source.\n'
 printf 'For a simple console window to share in Discord, open GC573 Preview with OBS closed.\n'
-printf 'Check the driver: systemctl status gc573d.service --no-pager, or gc573d status\n'
+printf 'Check initialization: systemctl status gc573-native-system.service --no-pager\n'
 printf 'OBS video/audio setup is in README.md, under "Using the card".\n'
-printf 'After updating or editing this checkout, rerun ./install.sh --skip-deps to install the new build.\n'
+printf 'After updating or editing this checkout, rerun ./install.sh --skip-deps to refresh boot startup.\n'

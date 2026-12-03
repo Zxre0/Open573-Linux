@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
 """Find exactly one GC573, or validate an explicitly selected PCI address."""
 from pathlib import Path
 import re

@@ -33,7 +33,7 @@
 #define GC573_PINNED_BYTES (64ULL << 20) /* engine needs ~46 MiB */
 #define GC573_MAX_AREAS 8
 
-static const char install_hint[] = "run ./install.sh to bind it to vfio-pci";
+static const char install_hint[] = "run ./install.sh --userspace to bind it to vfio-pci";
 
 /* ---- Small sysfs helpers ----------------------------------------------- */
 
@@ -1095,7 +1095,7 @@ int gc573_vfio_open(const char *bdf, struct gc573_hw **out,
 	if (v->container < 0) {
 		ret = -errno;
 		say(message, message_size, ret == -ENOENT ?
-		    "/dev/vfio/vfio does not exist; load the vfio-pci module (./install.sh sets this up)" :
+		    "/dev/vfio/vfio does not exist; load the vfio-pci module (./install.sh --userspace sets this up)" :
 		    "Cannot open /dev/vfio/vfio: %s", strerror(-ret));
 		goto fail;
 	}
@@ -1110,7 +1110,7 @@ int gc573_vfio_open(const char *bdf, struct gc573_hw **out,
 		ret = -errno;
 		if (ret == -EACCES || ret == -EPERM)
 			say(message, message_size,
-			    "No permission to open %s; the gc573d service hands it to your user when it starts (run ./install.sh, or start gc573d.service)",
+			    "No permission to open %s; the gc573d service hands it to your user when it starts (run ./install.sh --userspace, or start gc573d.service)",
 			    path);
 		else if (ret == -EBUSY)
 			say(message, message_size,
@@ -1269,7 +1269,7 @@ static bool check_node(FILE *out, const char *path, const char *missing_fix)
 		return false;
 	}
 	if (faccessat(AT_FDCWD, path, R_OK | W_OK, AT_EACCESS)) {
-		fprintf(out, "problem: this user cannot read and write %s; the gc573d service hands it to your user when it starts (run ./install.sh, or start gc573d.service)\n",
+		fprintf(out, "problem: this user cannot read and write %s; the gc573d service hands it to your user when it starts (run ./install.sh --userspace, or start gc573d.service)\n",
 			path);
 		return false;
 	}
@@ -1342,11 +1342,11 @@ int gc573_vfio_check_at(const char *sysfs, const char *dev, FILE *out)
 			closedir(dir);
 	}
 	snprintf(path, sizeof(path), "%s/vfio/vfio", dev);
-	if (!check_node(out, path, "load the vfio-pci module (./install.sh sets this up)"))
+	if (!check_node(out, path, "load the vfio-pci module (./install.sh --userspace sets this up)"))
 		problems++;
 	if (group >= 0) {
 		snprintf(path, sizeof(path), "%s/vfio/%d", dev, group);
-		if (!check_node(out, path, "it appears once the card is bound to vfio-pci; run ./install.sh"))
+		if (!check_node(out, path, "it appears once the card is bound to vfio-pci; run ./install.sh --userspace"))
 			problems++;
 	}
 	if (has_ipc_lock()) {

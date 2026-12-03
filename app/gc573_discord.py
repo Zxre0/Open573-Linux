@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
 """Discord status while GC573 Preview runs, over Discord's local IPC socket."""
 import json
 import os

@@ -1,86 +1,86 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""GC573 Control: RGB lighting, capture mode and live HDMI input status.
-
-Talks to the gc573d driver over its control socket; the driver saves the
-lighting and mode it accepts and restores them when it starts.
-"""
+"""GC573 Control: local V4L2 RGB controls and live FPGA input status."""
 import argparse
+import fcntl
 import json
+import os
+from pathlib import Path
+import struct
 import sys
 
-import gc573_client as client
-from gc573_client import parse_status, validate  # noqa: F401  (used by tools and tests)
-
+CID_MODE = 0x00982900
+CID_COLOR = CID_MODE + 1
+CID_BRIGHTNESS = CID_MODE + 2
+VIDIOC_S_CTRL = 0xC008561C
 MODES = ('Rainbow', 'Solid', 'Off')
-CAPTURE_MODES = (('capture', 'Capture · 1080p60 with HDMI OUT'),
-                 ('scaled', 'Scaled · HDMI OUT at source timing'),
-                 ('passthrough', 'Passthrough only · no capture'),
-                 ('experimental-144hz', 'Experimental 144 Hz input'))
+SETTINGS = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'gc573-control/settings.json'
 
 
-def card_text(values):
-    """(signal, details, audio) for a status that carries the card keys."""
-    if values.get('audio_prepare_error'):
-        audio = 'HDMI audio needs a 48 kHz stereo PCM signal'
-    elif values.get('audio_registered'):
-        audio = 'HDMI audio · 48 kHz stereo · ' + ('Capturing' if values.get('audio_running') else 'Ready')
-    else:
-        audio = 'HDMI audio unavailable · requires 48 kHz stereo PCM'
-    if values.get('input_present'):
-        fps = values.get('input_fps_milli', 0) / 1000
-        signal = f"{values.get('input_width', 0)} × {values.get('input_height', 0)}  ·  {fps:.2f} fps"
-        active = values.get('capture_streaming', 0) == 1
-        details = 'HDMI signal detected  •  ' + ('Capturing' if active else 'Ready')
-    else:
-        signal = 'No HDMI signal'
-        details = 'Connect an active HDMI source.'
-    if values.get('capture_error') == -67:
-        details = 'Waiting for supported HDMI input to return…'
-    elif values.get('capture_error', 0):
-        details = 'Capture needs recovery; input status is shown above.'
-    if values.get('hdmi_error', 0):
-        details = f"HDMI setup stopped at phase {values.get('hdmi_phase', 0)} (error {values['hdmi_error']})."
-    elif values.get('hdmi_deferred') and not values.get('hdmi_ready'):
-        details = ('Waiting for stable HDMI timing…' if values.get('hdmi_phase') == 16
-                   else 'Driver loaded · waiting for supported HDMI input…')
-        audio = 'HDMI audio · waiting for input'
-    if values.get('scaled_capture'):
-        if values.get('combined_error'):
-            details = f"Scaled capture setup stopped: {values['combined_error']} (phase {values.get('combined_phase', 0)})"
-        elif values.get('external_format_rejected'):
-            details = 'Waiting for RGB 8-bit SDR input · capture resumes automatically'
-        elif values.get('combined_ready'):
-            output = 'HDMI OUT keeps the input mode' if values.get('external_active') else 'HDMI OUT waiting for display'
-            details = (f"Capture {values.get('capture_width', 1920)} × {values.get('capture_height', 1080)} · "
-                       f"up to {values.get('capture_fps_limit', 60)} fps · {output}")
-        else:
-            details = 'Waiting for HDMI and scaled capture setup…'
-    if values.get('passthrough_only'):
-        if values.get('external_active'):
-            signal = (f"{values.get('external_width', 0)} × {values.get('external_height', 0)} · "
-                      f"{values.get('external_fps_milli', 0) / 1000:.2f} Hz (estimate)")
-            details = 'HDMI OUT active · experimental SDR passthrough'
-        elif values.get('external_error'):
-            signal = 'HDMI OUT setup stopped'
-            details = f"Phase {values.get('external_phase', 0)} · error {values['external_error']}"
-        else:
-            signal = 'HDMI OUT · waiting for signal'
-            details = 'Negotiating the display’s supported modes…'
-        audio = 'Passthrough mode · OBS video/audio capture disabled'
-    return signal, details, audio
+def parse_status(text):
+    values = {}
+    for line in text.splitlines():
+        if '=' in line:
+            key, value = line.split('=', 1)
+            try:
+                values[key] = int(value, 16 if value.startswith('0x') else 10)
+            except ValueError:
+                pass
+    return values
 
 
-def status_text(values, error=None):
-    """(signal, details, audio) for any poll result, including no daemon."""
-    if values is None:
-        if isinstance(error, client.NoAnswer):
-            return 'Driver not responding', str(error), ''
-        return 'Driver not running', str(error or client.NOT_RUNNING), ''
-    summary = client.describe(values)
-    if summary:
-        return summary + ('',)
-    return card_text(values)
+def discover(root=Path('/sys/class/video4linux')):
+    result = []
+    for node in sorted(root.glob('video*')):
+        try:
+            pci = (node / 'device').resolve()
+            if (pci / 'vendor').read_text().strip() != '0x1461' or (pci / 'device').read_text().strip() != '0x0054':
+                continue
+            if (pci / 'subsystem_device').read_text().strip() != '0x5730':
+                continue
+            if (pci / 'driver').resolve().name != 'gc573_native':
+                continue
+            result.append((Path('/dev') / node.name, pci / 'bringup_status'))
+        except OSError:
+            continue
+    return result
+
+
+def validate(mode, color, brightness):
+    if type(mode) is not int or mode not in range(3):
+        raise ValueError('Select Rainbow, Solid or Off.')
+    if type(color) is not int or not 0 <= color <= 0xffffff:
+        raise ValueError('Color must be a six-digit RGB color.')
+    if type(brightness) is not int or not 0 <= brightness <= 100:
+        raise ValueError('Brightness must be between 0 and 100.')
+
+
+def apply(device, mode, color, brightness):
+    validate(mode, color, brightness)
+    fd = os.open(device, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        for control, value in ((CID_COLOR, color), (CID_BRIGHTNESS, brightness), (CID_MODE, mode)):
+            fcntl.ioctl(fd, VIDIOC_S_CTRL, struct.pack('Ii', control, value))
+    finally:
+        os.close(fd)
+
+
+def save(mode, color, brightness):
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    temp = SETTINGS.with_suffix('.tmp')
+    temp.write_text(json.dumps(dict(mode=mode, color=color, brightness=brightness)) + '\n')
+    temp.replace(SETTINGS)
+
+
+def restore():
+    if not SETTINGS.exists():
+        return
+    data = json.loads(SETTINGS.read_text())
+    values = [data[k] for k in ('mode', 'color', 'brightness')]
+    validate(*values)
+    devices = discover()
+    if devices:
+        apply(devices[0][0], *values)
 
 
 def run_gui():
@@ -91,19 +91,15 @@ def run_gui():
     class Control(Gtk.Application):
         def __init__(self):
             super().__init__(application_id='io.github.gc573.Control')
+            self.device = None
             self.initialized = False
-            self.mode_known = False
-            self.busy = False
-            self.values = None
-            self.poller = None
 
         def do_activate(self):
             if self.get_active_window():
                 self.get_active_window().present()
                 return
             win = Gtk.ApplicationWindow(application=self, title='GC573 Control')
-            win.set_default_size(590, 580)
-            win.connect('close-request', self.close)
+            win.set_default_size(590, 510)
             css = Gtk.CssProvider()
             css.load_from_data(b"""
                 window { background: #151922; color: #edf2fa; }
@@ -125,13 +121,12 @@ def run_gui():
                     widget.add_css_class(style)
                 return widget
             outer.append(label('GC573 Control', 'title'))
-            outer.append(label('HDMI input, capture mode and lighting', 'muted'))
+            outer.append(label('HDMI input and lighting', 'muted'))
             panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             panel.add_css_class('panel')
             panel.set_margin_top(14)
             self.signal = label('Looking for your capture card…', 'signal')
             self.details = label('', 'muted')
-            self.details.set_wrap(True)
             self.audio = label('', 'muted')
             panel.append(self.signal)
             panel.append(self.details)
@@ -139,13 +134,6 @@ def run_gui():
             outer.append(panel)
             grid = Gtk.Grid(column_spacing=24, row_spacing=15)
             grid.set_margin_top(18)
-            self.capture_mode = Gtk.DropDown.new_from_strings([text for _name, text in CAPTURE_MODES])
-            self.switch_button = Gtk.Button(label='Switch')
-            self.switch_button.connect('clicked', self.switch_mode)
-            mode_row = Gtk.Box(spacing=10)
-            self.capture_mode.set_hexpand(True)
-            mode_row.append(self.capture_mode)
-            mode_row.append(self.switch_button)
             self.mode = Gtk.DropDown.new_from_strings(MODES)
             self.color = Gtk.ColorButton()
             rgba = Gdk.RGBA(); rgba.parse('#ffffff'); self.color.set_rgba(rgba)
@@ -153,9 +141,7 @@ def run_gui():
             self.brightness = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
             self.brightness.set_value(100)
             self.brightness.set_digits(0)
-            rows = (('Capture mode', mode_row), ('Lighting', self.mode),
-                    ('Solid color', self.color), ('Brightness', self.brightness))
-            for row, (name, widget) in enumerate(rows):
+            for row, (name, widget) in enumerate((('Lighting',self.mode),('Solid color',self.color),('Brightness',self.brightness))):
                 grid.attach(label(name, ''), 0, row, 1, 1)
                 widget.set_hexpand(True)
                 grid.attach(widget, 1, row, 1, 1)
@@ -169,117 +155,122 @@ def run_gui():
             self.message = label('Changes apply without interrupting OBS.', 'muted')
             self.message.set_wrap(True)
             outer.append(self.message)
-            self.update_sensitivity()
-            # The socket is only ever used from worker threads; results come
-            # back to the GTK main loop through idle callbacks.
-            self.poller = client.StatusPoller(
-                lambda values, error: GLib.idle_add(self.show_status, values, error)).start()
+            self.update()
+            GLib.timeout_add(1000, self.update)
             win.present()
 
-        def close(self, *_args):
-            if self.poller:
-                self.poller.stop()
-                self.poller = None
-            return False
-
-        def update_sensitivity(self):
-            values = self.values
-            card = values is not None and values.get('daemon_state') != 'test-pattern'
-            self.apply_button.set_sensitive(card and not self.busy and 'rgb_mode' in values)
-            self.switch_button.set_sensitive(card and not self.busy)
-
         def commit(self, _):
+            if not self.device:
+                return
             rgba = self.color.get_rgba()
             color = (round(rgba.red * 255) << 16) | (round(rgba.green * 255) << 8) | round(rgba.blue * 255)
             values = (self.mode.get_selected(), color, round(self.brightness.get_value()))
-            self.busy = True
-            self.update_sensitivity()
-            self.message.set_text('Applying lighting…')
-            client.background(lambda: client.set_rgb(*values),
-                              lambda _result, error: GLib.idle_add(self.lighting_done, error))
-
-        def lighting_done(self, error):
-            self.busy = False
-            if error is None:
+            try:
+                apply(self.device, *values)
+                save(*values)
                 self.message.set_text('Lighting applied and saved.')
-            else:
-                self.message.set_text(f'Lighting was not applied: {error}')
-            self.update_sensitivity()
-            return GLib.SOURCE_REMOVE
+            except PermissionError:
+                self.message.set_text('Access denied. Your session needs access to the video device.')
+            except (OSError, ValueError) as exc:
+                self.message.set_text(f'Lighting was not applied: {exc}')
 
-        def switch_mode(self, _):
-            name = CAPTURE_MODES[self.capture_mode.get_selected()][0]
-            self.busy = True
-            self.update_sensitivity()
-            note = ' Passthrough disables host video and audio capture.' if name == 'passthrough' else ''
-            self.message.set_text(f'Switching to {name} mode… this can take up to a minute.{note}')
-            client.background(lambda: client.set_mode(name),
-                              lambda result, error: GLib.idle_add(self.mode_done, name, result, error))
-
-        def mode_done(self, name, result, error):
-            self.busy = False
-            if error is not None:
-                self.message.set_text(f'{name.capitalize()} mode was not started: {error}')
-                self.mode_known = False
-            elif result:
-                reason = result.partition(':')[2].strip() or result
-                self.message.set_text(f'{name.capitalize()} mode saved; {reason}.')
-            else:
-                self.message.set_text(f'{name.capitalize()} mode active and saved.')
-            self.update_sensitivity()
-            if self.poller:
-                self.poller.refresh()
-            return GLib.SOURCE_REMOVE
-
-        def show_status(self, values, error):
-            if values is None and self.busy and isinstance(error, client.NoAnswer):
-                return GLib.SOURCE_REMOVE  # the daemon answers once the switch is done
-            self.values = values
-            signal, details, audio = status_text(values, error)
-            self.signal.set_text(signal)
-            self.details.set_text(details)
-            self.audio.set_text(audio)
-            if values is None:
-                self.initialized = self.mode_known = False
-            else:
-                names = [name for name, _text in CAPTURE_MODES]
-                if not self.mode_known and not self.busy and values.get('daemon_mode') in names:
-                    self.capture_mode.set_selected(names.index(values['daemon_mode']))
-                    self.mode_known = True
-                if not self.initialized and 'rgb_mode' in values:
-                    self.mode.set_selected(min(values.get('rgb_mode', 0), 2))
-                    rgba = Gdk.RGBA(); rgba.parse(f"#{values.get('rgb_color', 0xffffff):06x}")
-                    self.color.set_rgba(rgba)
-                    self.brightness.set_value(values.get('rgb_brightness', 100))
-                    self.initialized = True
-                if values.get('led_error', 0):
-                    self.message.set_text('The driver reported a lighting error.')
-            self.update_sensitivity()
-            return GLib.SOURCE_REMOVE
+        def update(self):
+            devices = discover()
+            self.device = devices[0][0] if devices else None
+            self.apply_button.set_sensitive(bool(devices))
+            try:
+                if not devices:
+                    self.signal.set_text('Card not available')
+                    self.details.set_text('Waiting for the native GC573 driver.')
+                    self.audio.set_text('')
+                    self.initialized = False
+                else:
+                    values = parse_status(devices[0][1].read_text())
+                    if values.get('audio_prepare_error'):
+                        self.audio.set_text('HDMI audio needs a 48 kHz stereo PCM signal')
+                    elif values.get('audio_registered'):
+                        self.audio.set_text('HDMI audio · 48 kHz stereo · ' + ('Capturing' if values.get('audio_running') else 'Ready'))
+                    else:
+                        self.audio.set_text('HDMI audio unavailable · requires 48 kHz stereo PCM')
+                    if values.get('input_present'):
+                        fps = values.get('input_fps_milli', 0) / 1000
+                        self.signal.set_text(f"{values.get('input_width',0)} × {values.get('input_height',0)}  ·  {fps:.2f} fps")
+                        active = values.get('capture_streaming', 0) == 1
+                        self.details.set_text('HDMI signal detected  •  ' + ('Capturing' if active else 'Ready'))
+                    else:
+                        self.signal.set_text('No HDMI signal')
+                        self.details.set_text('Connect an active HDMI source.')
+                    if not self.initialized:
+                        self.mode.set_selected(min(values.get('rgb_mode',0),2))
+                        rgba = Gdk.RGBA(); rgba.parse(f"#{values.get('rgb_color',0xffffff):06x}")
+                        self.color.set_rgba(rgba)
+                        self.brightness.set_value(values.get('rgb_brightness',100))
+                        self.initialized = True
+                    if values.get('capture_error') == -67:
+                        self.details.set_text('Waiting for supported HDMI input to return…')
+                    elif values.get('capture_error',0):
+                        self.details.set_text('Capture needs recovery; input status is shown above.')
+                    if values.get('hdmi_error', 0):
+                        self.details.set_text(f"HDMI setup stopped at phase {values.get('hdmi_phase', 0)} (error {values['hdmi_error']}).")
+                    elif values.get('hdmi_deferred') and not values.get('hdmi_ready'):
+                        self.details.set_text('Waiting for stable HDMI timing…' if values.get('hdmi_phase') == 16
+                                              else 'Driver loaded · waiting for supported HDMI input…')
+                        self.audio.set_text('HDMI audio · waiting for input')
+                    if values.get('scaled_capture'):
+                        if values.get('combined_error'):
+                            self.details.set_text(f"Scaled capture setup stopped: {values['combined_error']} (phase {values.get('combined_phase',0)})")
+                        elif values.get('external_format_rejected'):
+                            self.details.set_text('Waiting for RGB 8-bit SDR input · capture resumes automatically')
+                        elif values.get('combined_ready'):
+                            output = 'HDMI OUT keeps the input mode' if values.get('external_active') else 'HDMI OUT waiting for display'
+                            self.details.set_text(f"Capture {values.get('capture_width',1920)} × {values.get('capture_height',1080)} · up to {values.get('capture_fps_limit',60)} fps · {output}")
+                        else:
+                            self.details.set_text('Waiting for HDMI and scaled capture setup…')
+                    if values.get('passthrough_only'):
+                        if values.get('external_active'):
+                            self.signal.set_text(f"{values.get('external_width',0)} × {values.get('external_height',0)} · {values.get('external_fps_milli',0)/1000:.2f} Hz (estimate)")
+                            self.details.set_text('HDMI OUT active · experimental SDR passthrough')
+                        elif values.get('external_error'):
+                            self.signal.set_text('HDMI OUT setup stopped')
+                            self.details.set_text(f"Phase {values.get('external_phase',0)} · error {values['external_error']}")
+                        else:
+                            self.signal.set_text('HDMI OUT · waiting for signal')
+                            self.details.set_text('Negotiating the display’s supported modes…')
+                        self.audio.set_text('Passthrough mode · OBS video/audio capture disabled')
+                    if values.get('led_error',0):
+                        self.message.set_text('The driver reported a lighting error.')
+            except OSError:
+                self.signal.set_text('Card disconnected')
+                self.details.set_text('Waiting for the native driver…')
+                self.audio.set_text('')
+                self.initialized = False
+            return GLib.SOURCE_CONTINUE
 
     Control().run([sys.argv[0]])
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--status', action='store_true', help='print live status as JSON')
-    parser.add_argument('--mode', choices=['rainbow', 'solid', 'off'], help='set the RGB lighting, then exit')
+    parser.add_argument('--restore', action='store_true', help='restore saved RGB settings, then exit')
+    parser.add_argument('--mode', choices=['rainbow', 'solid', 'off'])
     parser.add_argument('--color', default='ffffff')
     parser.add_argument('--brightness', type=int, default=100)
     args = parser.parse_args()
     try:
         if args.status:
-            try:
-                values = dict(client.status(), available=True)
-            except client.Unavailable as exc:
-                values = {'available': False, 'error': str(exc)}
-            print(json.dumps(values, indent=2))
+            devices = discover()
+            print(json.dumps(parse_status(devices[0][1].read_text()) if devices else {'available': False}, indent=2))
+        elif args.restore:
+            restore()
         elif args.mode:
-            client.set_rgb(['rainbow', 'solid', 'off'].index(args.mode),
-                           int(args.color.lstrip('#'), 16), args.brightness)
+            devices = discover()
+            if not devices:
+                raise ValueError('No native GC573 video device is available.')
+            apply(devices[0][0], ['rainbow', 'solid', 'off'].index(args.mode), int(args.color.lstrip('#'), 16), args.brightness)
         else:
             run_gui()
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f'GC573: {exc}\n')
 
 

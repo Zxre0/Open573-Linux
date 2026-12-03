@@ -17,8 +17,8 @@ fi
 [[ $EUID -ne 0 ]] || { echo 'Run as your desktop user; sudo is requested when needed.' >&2; exit 1; }
 daemon=$project/.build/gc573d
 [[ -x $daemon ]] || daemon=$installed
-[[ -x $daemon ]] || { echo 'Build gc573d first: make' >&2; exit 1; }
-[[ -x $bind ]] || { echo 'Install first: ./install.sh' >&2; exit 1; }
+[[ -x $daemon ]] || { echo 'Build gc573d first: make -C userspace' >&2; exit 1; }
+[[ -x $bind ]] || { echo 'Install first: ./install.sh --userspace' >&2; exit 1; }
 user=$(id -un)
 
 was_active=0

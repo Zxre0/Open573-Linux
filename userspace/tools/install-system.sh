@@ -24,7 +24,7 @@ account=${SUDO_USER:-}
 uid=$(id -u -- "$account")
 [[ $uid =~ ^[0-9]+$ && $uid -gt 0 ]] || { echo "Refusing to run gc573d as uid $uid." >&2; exit 1; }
 [[ -f $project/.build/gc573d && -x $project/.build/gc573d ]] || {
-    echo 'Build gc573d first (make, as your user).' >&2; exit 1;
+    echo 'Build gc573d first (make -C userspace, as your user).' >&2; exit 1;
 }
 
 staging=$(mktemp -d)

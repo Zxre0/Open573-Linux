@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute gc573d's combined-mode policy (daemon/card.c) with synthetic MMIO/protocol edges.
+"""Execute production combined-mode policy with synthetic MMIO/protocol edges.
 This is component evidence only, never kernel/device capture evidence.
 """
 import os
@@ -14,19 +14,19 @@ PROJECT=Path(__file__).resolve().parents[1]
 
 class HeadlessPolicyTest(unittest.TestCase):
     def test_opt_in_reaches_input_ready_without_an_external_display(self):
-        source=(PROJECT/'daemon/card.c').read_text()
+        source=(PROJECT/'driver/gc573_pci.c').read_text()
         match=re.search(r'^static int gc573_combined_poll\(.*?^}',source,re.M|re.S)
         if match is None:
             self.fail('Missing production combined poll')
         program=r'''
 #include <assert.h>
 #include <stdbool.h>
-#include <errno.h>
+#include <linux/errno.h>
 #include "gc573_hdmi.h"
 #include "gc573_passthrough.h"
 #include "gc573_modes.h"
-struct gc573_card {
-    struct { bool experimental_144hz; } options;
+#define smp_store_release(p,v) (*(p)=(v))
+struct gc573_device {
     struct gc573_passthrough_state external;
     struct gc573_hdmi hdmi;
     struct gc573_block_io hdmi_io;
@@ -34,7 +34,7 @@ struct gc573_card {
     int combined_error;
     bool hdmi_ready;
 };
-static void gc573_set_ready(struct gc573_card *card,bool ready) {card->hdmi_ready=ready;}
+static bool experimental_144hz;
 static unsigned int external_calls,internal_calls,receiver_calls;
 struct sim { unsigned int regs[1100]; };
 static unsigned int read_reg(void *ctx,unsigned int offset) {return ((struct sim*)ctx)->regs[offset/4];}
@@ -60,19 +60,19 @@ static int fake_receiver(const struct gc573_block_io *io,const struct gc573_sign
 '''+match.group()+r'''
 int main(void) {
     struct sim sim={0};
-    struct gc573_card card={0};
+    struct gc573_device card={0};
     card.hdmi_io=(struct gc573_block_io){.ctx=&sim,.read=read_reg,.write=write_reg};
     sim.regs[0x1004/4]=1; sim.regs[0x1008/4]=640;
     sim.regs[0x100c/4]=1440; sim.regs[0x1010/4]=694444;
     /* The legacy combined profile retains its real-display dependency. */
     assert(!gc573_combined_poll(&card));
     assert(external_calls==1 && !internal_calls && !card.hdmi_ready);
-    card.options.experimental_144hz=true;
+    experimental_144hz=true;
     for (unsigned int i=0;i<4;i++) assert(!gc573_combined_poll(&card));
     assert(external_calls==1); /* No monitor probe, EDID rewrite or TX2 setup. */
     assert(internal_calls==1 && receiver_calls==1 && card.hdmi_ready);
     assert(card.combined_phase==3 && card.combined_period==694444);
-    struct gc573_card ready_card=card;
+    struct gc573_device ready_card=card;
     sim.regs[0x1010/4]=719424; /* ~139 Hz: inside the old 10% drift band. */
     assert(!gc573_combined_poll(&card) && !card.hdmi_ready && !card.combined_phase);
     card=ready_card; sim.regs[0x1010/4]=694444;

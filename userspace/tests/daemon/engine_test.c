@@ -10,7 +10,7 @@
 #include <string.h>
 #include <linux/errno.h>
 #include "gc573_block.h"
-#include "../receiver_fake.h"
+#include "receiver_fake.h" /* ../tests, shared with the protocol tests */
 #include "fake_fpga.h"
 
 /* ---- gc573_log (main.c in the daemon) --------------------------------- */
