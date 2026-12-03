@@ -1,12 +1,28 @@
 #!/usr/bin/env python3
-"""Collect PCI metadata only: no MMIO access, configuration writes or sudo."""
+# SPDX-License-Identifier: GPL-2.0-only
+"""Collect a GC573 diagnostic report: PCI facts from sysfs and gc573d state.
+
+Read-only: no MMIO access, configuration writes or sudo.
+"""
 import argparse
 import datetime
+import importlib.util
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import resource
+import shutil
 import struct
+import subprocess
+import sys
+
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT / 'app'))
+import gc573_client as client  # noqa: E402
+
+CHECK_SECONDS = 30
 
 
 def read_text(path):
@@ -33,22 +49,35 @@ def decode_header(data):
     }
 
 
-def collect(bdf):
-    device = Path("/sys/bus/pci/devices") / bdf
+def link_name(path):
+    return path.resolve().name if path.is_symlink() else None
+
+
+def collect_pci(bdf, root=Path("/sys/bus/pci/devices"), vfio=Path("/dev/vfio")):
+    device = root / bdf
     if not device.is_dir():
         raise ValueError(f"PCI device {bdf} does not exist")
     fields = ("vendor", "device", "subsystem_vendor", "subsystem_device", "class",
               "revision", "resource", "current_link_speed", "current_link_width",
               "max_link_speed", "max_link_width", "enable", "irq", "modalias")
+    group = link_name(device / "iommu_group")
     result = {
-        "collected_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "kernel": platform.release(), "bdf": bdf,
+        "bdf": bdf,
         "pci": {name: read_text(device / name) for name in fields},
-        "driver": (device / "driver").resolve().name if (device / "driver").is_symlink() else None,
-        "iommu_group": (device / "iommu_group").resolve().name if (device / "iommu_group").is_symlink() else None,
-        "installed_kernel_trees": sorted(p.name for p in Path("/lib/modules").iterdir() if p.is_dir()),
-        "video_devices": sorted(str(p) for p in Path("/dev").glob("video*")),
+        "driver": link_name(device / "driver"),
+        "iommu_group": group,
     }
+    if group is not None:
+        members = device / "iommu_group" / "devices"
+        try:
+            result["iommu_group_devices"] = {
+                path.name: link_name(path / "driver") for path in sorted(members.iterdir())}
+        except OSError as exc:
+            result["iommu_group_devices"] = {"error": str(exc)}
+        node = vfio / group
+        result["vfio_group_node"] = {
+            "path": str(node), "exists": node.exists(),
+            "read_write": os.access(node, os.R_OK | os.W_OK)}
     try:
         with (device / "config").open("rb") as stream:
             header = stream.read(64)
@@ -56,28 +85,73 @@ def collect(bdf):
         result["pci_header_hex"] = header.hex()
     except (OSError, ValueError) as exc:
         result["pci_header"] = {"error": str(exc)}
-    if (device / "bringup_status").exists():
-        result["native_probe"] = read_text(device / "bringup_status")
+    return result
+
+
+def find_gc573d():
+    built = PROJECT / ".build/gc573d"
+    if built.is_file() and os.access(built, os.X_OK):
+        return str(built)
+    return shutil.which("gc573d")
+
+
+def run_check(binary):
+    if binary is None:
+        return {"error": "gc573d was not found (build it with make, or install it)"}
+    try:
+        done = subprocess.run([binary, "--check"], capture_output=True, text=True,
+                              timeout=CHECK_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"binary": binary, "error": str(exc)}
+    return {"binary": binary, "exit_status": done.returncode,
+            "output": done.stdout.splitlines(), "errors": done.stderr.splitlines()}
+
+
+def collect_daemon():
+    try:
+        return {"running": True, "status": client.status()}
+    except client.Unavailable as exc:
+        return {"running": False, "error": str(exc)}
+
+
+def memlock_limit():
+    soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    show = lambda value: "unlimited" if value == resource.RLIM_INFINITY else value
+    return {"soft_bytes": show(soft), "hard_bytes": show(hard)}
+
+
+def find_card(bdf=None):
+    spec = importlib.util.spec_from_file_location("find_card", Path(__file__).with_name("find-card.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.find_card(bdf)
+
+
+def collect(bdf):
+    result = {
+        "collected_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "kernel": platform.release(),
+        "kernel_command_line": read_text(Path("/proc/cmdline")),
+        "memlock_limit": memlock_limit(),
+    }
+    try:
+        result["card"] = collect_pci(bdf if bdf else find_card())
+    except (OSError, ValueError) as exc:
+        result["card"] = {"error": str(exc)}
+    result["daemon"] = collect_daemon()
+    result["check"] = run_check(find_gc573d())
     return result
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bdf")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bdf", help="PCI address, when more than one GC573 is installed")
     args = parser.parse_args()
-    if args.bdf is None:
-        import subprocess
-        detected = subprocess.run([str(Path(__file__).with_name('find-card.py'))], text=True, capture_output=True)
-        if detected.returncode:
-            parser.error(detected.stderr.strip())
-        args.bdf = detected.stdout.strip()
-    if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.bdf):
-        parser.error("Expected a PCI address such as 0000:05:00.0")
-    try:
-        result = collect(args.bdf.lower())
-    except (OSError, ValueError) as exc:
-        parser.exit(1, f"{exc}\n")
-    print(json.dumps(result, indent=2))
+    if args.bdf is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.bdf):
+            parser.error("Expected a PCI address such as 0000:05:00.0")
+        args.bdf = args.bdf.lower()
+    print(json.dumps(collect(args.bdf), indent=2))
 
 
 if __name__ == "__main__":

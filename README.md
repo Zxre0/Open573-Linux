@@ -6,14 +6,29 @@ control app, developed through hardware testing and research of AVerMedia's
 official driver protocol. It does not install or link a community driver or
 require a proprietary runtime binary.
 
-**Version: 0.47.0 · Status: experimental · License: GPL-2.0-only**
+**Version: 0.48.0 · Status: experimental · License: GPL-2.0-only**
 
-Native **1080p60 capture works in OBS**. The driver also exposes HDMI audio through
-ALSA, RGB lighting controls, and live incoming resolution/frame-rate information.
+The driver is a userspace program, `gc573d`. It reaches the card through the
+kernel's own `vfio-pci` driver and publishes video and HDMI audio as PipeWire
+sources. There is no kernel module to build, sign or rebuild after a kernel
+update, so it also works with Secure Boot and kernel lockdown. It provides RGB
+lighting controls and live incoming resolution/frame-rate information.
 This project is not affiliated with or endorsed by AVerMedia or OpenAI.
 
+> **Status of 0.48.0: first hardware run done, little else.** Versions up to
+> 0.47.0 were an out-of-tree kernel module (`gc573_native`, V4L2 + ALSA).
+> 0.48.0 moves the same register sequences into userspace. On 2026-12-02 it
+> ran on the owner's card: the service started, a 1080p59.94 input was
+> detected in `capture` mode, and after `gc573d mode scaled` GStreamer
+> captured 120 frames at 2560×1440 from a 1440p59.94 source and `pw-record`
+> recorded HDMI audio. Not yet checked with `gc573d`: 120 Hz sources, long
+> runs, OBS, service restarts and the passthrough modes. The other hardware
+> results in this README and in [docs/](docs/testing.md) were measured with
+> the kernel module. Open risks are listed under
+> [Known risks](#known-risks-of-the-userspace-driver) and in [TODO](TODO.md).
+
 **Contents:** [Tested systems](#tested-systems) ·
-[What works](#what-works) · [Install](#install) · [Secure Boot](#secure-boot) ·
+[What works](#what-works) · [Requirements](#requirements) · [Install](#install) ·
 [Using the card](#using-the-card) · [Capture modes](#capture-modes) ·
 [Manual install](#manual-install) · [Troubleshooting](#troubleshooting) ·
 [Uninstall](#uninstall) · [Development](#development)
@@ -22,19 +37,23 @@ This project is not affiliated with or endorsed by AVerMedia or OpenAI.
 
 | Distro | Kernel | Result |
 | --- | --- | --- |
-| CachyOS (x86_64) | `7.2.6-1-cachyos` | Capture, OBS, ALSA and RGB tested on hardware |
-| CachyOS | `7.2.3-1-cachyos`, `6.18.52-1-cachyos-lts` | Compiles; not run on hardware |
-| Fedora 44 (x86_64) | `7.2.11-200.fc44.x86_64` | Works, using the [manual install](#manual-install) |
-| Ubuntu | CI headers | Compiles in GitHub Actions; not a hardware test |
+| CachyOS (x86_64) | `7.2.6-1-cachyos` | Kernel-module driver (≤0.47): capture, OBS, ALSA and RGB tested on hardware |
+| Fedora 44 (x86_64) | `7.2.11-200.fc44.x86_64` | Kernel-module driver (≤0.47): worked with the manual install |
+| CachyOS (x86_64) | `7.3.7-2-cachyos-eac` | `gc573d` 0.48.0: first hardware run (1440p59.94 capture and audio in `scaled` mode); see the status note above |
+| Ubuntu 24.04 | CI | Builds `gc573d` and runs the hardware-independent tests in GitHub Actions |
 
 Other distributions and board revisions still need testing. Exact test
 package versions are in [docs/testing.md](docs/testing.md).
 
 ## What works
 
-| Feature | Status |
+All hardware results below were measured with the previous kernel-module
+driver (0.42–0.47). `gc573d` drives the card with the same register sequences,
+but has not repeated these tests yet.
+
+| Feature | Status (kernel-module driver) |
 | --- | --- |
-| 1080p60 capture | Hardware verified in OBS (RGB 8-bit input → V4L2 BGR24) |
+| 1080p60 capture | Hardware verified in OBS (RGB 8-bit input → BGR24) |
 | 720p and lower-rate 1080p | Implemented; more source modes need testing |
 | Native 1440p120 capture | Experimental; needs PCIe Gen2 ×4 ([details](docs/modes.md#native-1440p120-capture)) |
 | 1440p120 HDMI OUT + 1080p60 capture | Verified on a PS5 ([details](docs/modes.md#1440p-passthrough-with-1080p-capture)) |
@@ -42,13 +61,70 @@ package versions are in [docs/testing.md](docs/testing.md).
 | HDMI audio | Stereo 48 kHz recorded in OBS; channel order and A/V sync not yet verified |
 | RGB lighting | Rainbow, solid, off and brightness; works during capture |
 | HDMI passthrough | 1080p60 and 1440p120 confirmed; latency reported as very good but not measured |
-| Startup without a source | Devices and RGB load first; HDMI setup finishes when a source appears |
+| Startup without a source | Video/audio sources and RGB come up first; HDMI setup finishes when a source appears |
 | 4K / 1440p144 capture, HDR, suspend/resume, multichannel audio | **Not supported** |
 
 The card's [official specifications](https://www.avermedia.com/product-detail/GC573)
 (1080p240, 1440p144, 4K60 HDR) describe the hardware, not this driver.
 The driver targets PCI `1461:0054`, subsystem `1461:5730`, FPGA `20201015`, board
 `57300102`, and rejects unknown revisions. HDCP-protected content is not supported.
+
+### What changed in 0.48.0
+
+- **Video and audio are PipeWire nodes, not V4L2/ALSA devices.** There is no
+  `/dev/video*` device and no ALSA card any more. Applications that read
+  PipeWire cameras work (OBS's **Video Capture Device (PipeWire)** source
+  through the camera portal, GStreamer `pipewiresrc`, browsers through the
+  portal). **Applications that only speak V4L2 are not supported.**
+- No kernel headers, DKMS or module signing. Nothing to rebuild after a
+  kernel update.
+- An IOMMU is now required (see [Requirements](#requirements)).
+- Modes are switched through the running driver (`gc573d mode`, GC573
+  Control or `tools/set-mode.py`) without sudo and without reloading anything.
+
+### Known risks of the userspace driver
+
+None of these has been checked on the card yet:
+
+- **Reset on open/close.** On the test PC the card's only kernel reset method
+  is a secondary bus reset (`reset_method` reads `bus`), and vfio-pci normally
+  tries a reset when the device is opened and again when it is closed. Each
+  start or stop of `gc573d.service` may therefore reset the card (HDMI
+  passthrough may blip; whether FPGA/receiver state survives is unknown).
+  Mode switches keep the device open and do not do this. Startup reads the
+  real board state each time: a cold card gets the full checked start, an
+  initialized card takes the short path, and anything in between is refused
+  with an error rather than replaying hardware writes.
+- **Interrupts.** The daemon asks for MSI-X and falls back to MSI; which one
+  the card offers through VFIO is unknown.
+- **I2C read timing.** The kernel module issued each I2C read START and its
+  first status sample with interrupts disabled. A userspace process cannot do
+  that; `gc573d` raises the thread to real-time priority and counts samples
+  that came late (`start_read_max_us`, `start_read_late` in `gc573d status`).
+- **Audio latency.** Audio uses two 10 ms DMA buffers, so the interrupt
+  thread must be scheduled promptly.
+- **OBS** has not been tested with `gc573d`. Its PipeWire camera source
+  accepts BGRx/BGRA, which the driver offers; this was checked by reading the
+  OBS source only.
+- In testing with the test pattern, a GStreamer `pipewiresrc` consumer stalled
+  after a mid-stream size change, while a plain PipeWire consumer did not.
+  GStreamer `pipewiresink` hung on shutdown, which is why GC573 Preview plays
+  audio through `pulsesink`.
+
+## Requirements
+
+- Exactly one GC573, sudo access and systemd.
+- **An enabled IOMMU**: Intel VT-d or AMD-Vi (AMD IOMMU) switched on in the
+  firmware setup. On Intel, boot with `intel_iommu=on` where the distribution
+  does not enable it by default. Without it the card has no IOMMU group and
+  vfio-pci cannot be used.
+- Every other device in the card's IOMMU group must be unbound, bound to
+  vfio-pci, or a PCI bridge on `pcieport`. If a different device shares the
+  group, move the card to another slot.
+- PipeWire (the session that receives video and audio).
+
+`gc573d --check` reports all of this without touching the hardware (see
+[Troubleshooting](#troubleshooting)).
 
 ## Install
 
@@ -63,112 +139,79 @@ cd gc573-native
 
 The installer:
 
-- installs build tools, matching kernel headers, GTK/GStreamer and OBS
+- installs build tools, the PipeWire development files, GTK/GStreamer and OBS
   (pacman on Arch/CachyOS, apt on Debian/Ubuntu, dnf on Fedora);
-- builds the driver and installs **GC573 Control** and **GC573 Preview** in your app menu;
-- enables a boot service that loads the driver from a root-owned copy in
-  `/usr/local/lib/gc573-native` and restores your RGB settings.
+- builds `gc573d` as you and installs **GC573 Control** and **GC573 Preview**
+  in your app menu;
+- removes an older kernel-module installation (`tools/retire-legacy.sh`; if
+  the old `gc573_native` module is still in use it asks you to reboot);
+- copies the daemon to `/usr/local/bin/gc573d` and the bind helper to
+  `/usr/local/lib/gc573/vfio-bind` (root-owned copies, never links into your
+  checkout), and enables and starts the system service `gc573d.service`;
+- runs `gc573d --check` the way the service runs it.
 
-> **Fedora: the automatic installer is untested.** Fedora 44 works with the
-> [manual install](#manual-install), so we recommend that instead. If you try
-> `./install.sh` anyway, please report the result.
+`gc573d.service` starts at boot. A root-only pre-start step binds the card to
+vfio-pci and gives its `/dev/vfio/N` group node to your account; the daemon
+itself runs as **your user, not root** (it refuses to run as root), because it
+publishes to your PipeWire session. RGB and HDMI passthrough work before you
+log in; video and audio appear in PipeWire once your session is running.
 
-**Requirements:** sudo access, systemd, internet access, and exactly one GC573.
-With Secure Boot enabled, read [Secure Boot](#secure-boot) first. If you
-already installed the dependencies yourself, or use another distro, run
-`./install.sh --skip-deps`.
-
-**After updating or editing the source, rerun `./install.sh --skip-deps`**;
-otherwise boot keeps loading the old copy. Check startup with
-`systemctl status gc573-native-system.service --no-pager`.
-
-## Secure Boot
-
-With Secure Boot enabled, most distribution kernels only load modules signed by
-a trusted key. An unsigned module fails with `Key was rejected by service`.
-This is a one-time setup: once a key is enrolled, the boot service signs every
-module it builds, including rebuilds after kernel updates.
-
-**1. Check whether you need it.**
-
-```sh
-mokutil --sb-state
-cat /sys/module/module/parameters/sig_enforce
-cat /sys/kernel/security/lockdown
-```
-
-You need a key if Secure Boot is enabled **and** `sig_enforce` is `Y` or lockdown
-shows `[integrity]` or `[confidentiality]` (usual on Fedora, Ubuntu and Debian).
-If `sig_enforce` is `N` and lockdown is `[none]` (common on Arch/CachyOS with
-`sbctl`), skip this section.
-
-**2. Create and enroll a key.** The boot service signs with the key in
-`/etc/pki/akmods`, the same key Fedora uses for akmods drivers such as NVIDIA.
-If you already enrolled one, skip to step 3.
-
-```sh
-# Fedora
-sudo dnf install akmods mokutil
-sudo kmodgenca -a
-sudo mokutil --import /etc/pki/akmods/certs/public_key.der
-```
-
-```sh
-# Ubuntu, Debian and other distros that boot through shim
-sudo install -d -m 0755 /etc/pki/akmods/certs
-sudo install -d -m 0700 /etc/pki/akmods/private
-sudo openssl req -new -x509 -newkey rsa:2048 -nodes -days 36500 \
-  -subj "/CN=GC573 module signing/" -outform DER \
-  -keyout /etc/pki/akmods/private/private_key.priv \
-  -out /etc/pki/akmods/certs/public_key.der
-sudo mokutil --import /etc/pki/akmods/certs/public_key.der
-```
-
-`mokutil --import` asks for a one-time password. Reboot, choose **Enroll MOK →
-Continue → Yes** in the blue screen, enter the password and reboot again.
-Confirm with `mokutil --test-key /etc/pki/akmods/certs/public_key.der`
-("is already enrolled"). This needs the shim boot loader; with your own
-Secure Boot keys (e.g. `sbctl`), add the certificate to the firmware `db` instead.
-
-**3. Install.** The boot service now signs (and on Fedora, SELinux-labels) each
-build automatically. If you load the driver manually, sign after every build:
-
-```sh
-sudo ./tools/prepare-module.sh ".build/modules/$(uname -r)/gc573_native.ko" "$(uname -r)"
-```
-
-Keep `/etc/pki/akmods/private` readable only by root: anyone with that key can
-sign modules your kernel trusts.
+The installer's Fedora (dnf) and Debian/Ubuntu (apt) package lists have not
+been run on a fresh system for 0.48.0; please report the result.
+If you already installed the dependencies yourself, or use another distro, run
+`./install.sh --skip-deps`. **After updating or editing the source, rerun
+`./install.sh --skip-deps`**; otherwise the service keeps running the old copy.
+Check it with `systemctl status gc573d.service --no-pager` or `gc573d status`.
 
 ## Using the card
 
-For the default mode, send **1080p60, RGB 8-bit, SDR** with HDCP off and
-**48 kHz stereo PCM** audio to **HDMI IN**. Connect your display to **HDMI OUT**
+Send **RGB 8-bit, SDR** video with HDCP off and **48 kHz stereo PCM** audio to
+**HDMI IN**: up to 1440p120 in the default `scaled` mode, 1080p60 in `capture`
+mode. Connect your display to **HDMI OUT**
 before the driver starts if you want passthrough.
+
+The driver publishes two PipeWire nodes:
+
+| Node name | Class | Description | Formats |
+| --- | --- | --- | --- |
+| `gc573_video` | Video/Source (camera role) | AVerMedia GC573 | BGR, BGRx, BGRA; 1280×720, 1920×1080, and 2560×1440 where the mode and PCIe link allow |
+| `gc573_audio` | Audio/Source | AVerMedia GC573 HDMI Audio | S16LE, 48 kHz, stereo |
+
+The video node has one negotiated size and format at a time; a second
+application reading it uses the format the first one chose.
 
 ### GC573 Control
 
 Open **GC573 Control** from the app menu to set Rainbow, Solid or Off lighting
-and brightness, and to see the incoming resolution, frame rate and signal state.
-Settings are saved in `~/.config/gc573-control/settings.json`. No sudo needed.
+and brightness, switch the capture mode, and see the incoming resolution,
+frame rate and signal state. The driver saves the lighting in
+`~/.config/gc573-control/settings.json` and restores it at the next start.
+No sudo needed.
 
 ### OBS
 
-1. Add **Video Capture Device (V4L2)** → **AVerMedia GC573 Native**.
-2. Select **1920×1080**, **BGR3/BGR24**, **60 fps**, **Full** color range.
-3. Add **Audio Capture Device (ALSA)** → **Custom** → `hw:GC573,0`, **48000 Hz**.
-   Set OBS audio to 48 kHz stereo too.
+Not yet tested with `gc573d` (see [Known risks](#known-risks-of-the-userspace-driver)).
 
-The audio device is exclusive: close other programs using it first. For a stable
-path, use the card's entry in `/dev/v4l/by-path/` rather than `/dev/video0`.
+1. Add **Video Capture Device (PipeWire)** and pick **AVerMedia GC573**
+   (OBS asks through the camera portal).
+2. Select **1920×1080** at **60 fps**.
+3. For sound, add an **Audio Input Capture** and pick
+   **AVerMedia GC573 HDMI Audio**. Set OBS audio to 48 kHz stereo too.
+
+### GStreamer
+
+```sh
+gst-launch-1.0 pipewiresrc target-object=gc573_video ! videoconvert ! autovideosink
+```
 
 ### GC573 Preview (Discord, no OBS)
 
 **GC573 Preview** shows the capture in a normal window with console audio,
-Pause/Resume, volume and fullscreen (F11). Close OBS first; they can't share
-the device. In Discord, choose **Share Your Screen** and pick the preview
-window. Discord calls themselves have not been tested. For the lowest latency,
-play on HDMI OUT.
+Pause/Resume, volume and fullscreen (F11). Video comes from `gc573_video`
+through `pipewiresrc`; audio from `gc573_audio` through `pulsesrc`/`pulsesink`
+(PipeWire's PulseAudio server). In Discord, choose **Share Your Screen** and
+pick the preview window. Discord calls themselves have not been tested. For
+the lowest latency, play on HDMI OUT.
 
 While the preview window is open, your Discord status shows the project's
 Discord application with **AVerMedia GC573 running on Linux**, your
@@ -180,141 +223,193 @@ the preview works as usual and connects once Discord starts. To hide it,
 turn off **Share your detected activities with others** in Discord's
 Activity Privacy settings.
 
+### Command line
+
+The same binary talks to the running driver over its control socket
+(`/run/gc573/control.sock` for the service):
+
+```sh
+gc573d status                    # key=value status lines
+gc573d version
+gc573d rgb 1 0x00ff00 80         # MODE 0 rainbow, 1 solid, 2 off; COLOR; BRIGHTNESS 0-100
+gc573d mode scaled               # capture | scaled | passthrough | experimental-144hz
+```
+
+`gc573d status` prints `daemon_*` lines (version, mode, state, result, last
+error), `pw_*` lines (PipeWire connection and stream state), `daemon_busy`,
+and then, once the card is loaded, every key the kernel module's status file
+had, with the same names and formats, followed by `driver=gc573d`, `version`,
+`start_read_max_us` and `start_read_late`.
+
 ## Capture modes
 
-Switch modes with `tools/set-mode.py` (close OBS and Preview first). The choice
-is saved for the boot service.
+Switch modes in GC573 Control, with `gc573d mode NAME`, or with
+`python3 tools/set-mode.py NAME`, which also follows HDMI setup afterwards.
+No sudo is needed and capture apps can stay open. The driver saves an accepted
+mode in `~/.config/gc573-control/mode` and starts in it next time; with nothing
+saved it starts in `scaled`.
 
-| Mode | Command | What it does |
-| --- | --- | --- |
-| `capture` (default) | `python3 tools/set-mode.py capture` | 1080p60 source, capture + passthrough |
-| `scaled` | `python3 tools/set-mode.py scaled` | Passthrough at source timing (up to 1440p120); capture at 1080p/720p, or native 1440p120 on Gen2 ×4 |
-| `passthrough` | `python3 tools/set-mode.py passthrough` | High-rate HDMI OUT only (up to 1440p144 / 4K60); **no capture or audio** |
+| Mode | What it does |
+| --- | --- |
+| `scaled` (default) | Passthrough at source timing (up to 1440p120); capture at 1080p/720p, or native 1440p120 on Gen2 ×4 |
+| `capture` | 1080p60 source, capture + passthrough; 2560×1440 is not offered |
+| `passthrough` | High-rate HDMI OUT only (up to 1440p144 / 4K60); **no capture or audio** |
+| `experimental-144hz` | Input-only 1440p144 profile, capture capped at 60 fps; needs a cold card |
 
 These modes are experimental. PS5 settings, limitations and test results are in
-[docs/modes.md](docs/modes.md), along with the opt-in 1440p144 input profile.
+[docs/modes.md](docs/modes.md).
 
 ## Manual install
 
-Use this on Fedora or openSUSE, or if you prefer individual steps. Build on the
-machine that has the card (not in a container).
+Use this on other distributions, or if you prefer individual steps. Build on
+the machine that has the card (not in a container).
 
 ### 1. Dependencies
 
+`gc573d` needs a C compiler (gcc or clang), make, pkg-config and the
+libpipewire-0.3 development files. GC573 Preview also needs GTK 4, PyGObject
+and GStreamer with the `pipewiresrc`, `pulsesrc` and `pulsesink` elements.
+
 ```sh
-# Arch / CachyOS (use linux-cachyos-lts-headers etc. for other kernels)
-sudo pacman -Syu --needed base-devel git clang llvm python python-gobject gtk4 \
-  gstreamer gst-plugins-base gst-plugins-good kmod sudo util-linux v4l-utils \
-  alsa-utils obs-studio linux-cachyos-headers
+# Arch / CachyOS
+sudo pacman -S --needed base-devel git libpipewire python python-gobject gtk4 \
+  gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire kmod sudo obs-studio
 
 # Debian / Ubuntu / Mint
 sudo apt-get update
-sudo apt-get install build-essential git clang llvm python3 python3-gi \
+sudo apt-get install build-essential pkg-config git libpipewire-0.3-dev python3 python3-gi \
   gir1.2-gtk-4.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 \
-  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-alsa \
-  kmod sudo util-linux pciutils v4l-utils alsa-utils obs-studio "linux-headers-$(uname -r)"
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pulseaudio \
+  gstreamer1.0-pipewire kmod sudo obs-studio
 
-# Fedora (tested on Fedora 44)
-sudo dnf install gcc make git clang llvm elfutils-libelf-devel openssl-devel \
-  python3 python3-gobject gtk4 gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good \
-  kmod sudo util-linux pciutils v4l-utils alsa-utils obs-studio "kernel-devel-$(uname -r)"
-
-# openSUSE (default kernel)
-sudo zypper install gcc make git clang llvm libelf-devel libopenssl-devel \
-  kernel-devel kernel-default-devel python3 python3-gobject python3-gobject-Gdk \
-  typelib-1_0-Gtk-4_0 libgtk-4-1 kmod sudo util-linux pciutils v4l-utils \
-  alsa-utils obs-studio
+# Fedora
+sudo dnf install gcc make pkgconf-pkg-config git pipewire-devel python3 python3-gobject gtk4 \
+  gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer \
+  kmod sudo obs-studio
 ```
 
-The kernel headers must match the **running** kernel. If your package manager
-can't find them, update, reboot into the new kernel and retry. Check:
+These are the lists `./install.sh` uses. No kernel headers are needed.
 
-```sh
-uname -r
-cat "/lib/modules/$(uname -r)/build/include/config/kernel.release"   # must match
-```
-
-### 2. Build and load
+### 2. Build, check and install
 
 ```sh
 git clone https://github.com/Zxre0/Open573-Linux.git gc573-native
 cd gc573-native
-./tools/build.sh                      # no sudo; picks Clang or GCC from the kernel config
-sudo ./tools/load-probe.sh --start    # add a PCI address if you have several cards
-./tools/install-app.sh
+make                              # builds .build/gc573d; no sudo
+.build/gc573d --check             # IOMMU, vfio binding, permissions, memlock limit
+sudo tools/install-system.sh      # installs and enables gc573d.service for your account
+sudo systemctl start gc573d.service
+./tools/install-app.sh            # GC573 Control and GC573 Preview launchers
 ```
 
-Look for `capture_error=0` and `capture_video_registered=1`. With Secure Boot,
-sign the module between the build and load steps ([Secure Boot](#secure-boot)).
+`tools/install-system.sh` copies the daemon and `tools/vfio-bind.sh` to
+root-owned locations and fills in `packaging/gc573d.service.in` for the
+account that ran sudo. It never runs files from your checkout, so **rerun it
+after updating the source**. (`./install.sh --skip-deps` does all of step 2.)
 
-### 3. Load at boot
+Before the service has run once, `--check` reports that the card is not bound
+to vfio-pci and that `/dev/vfio/N` is missing; the service's pre-start step
+fixes both. A memlock-limit problem only matters when you start `gc573d` by
+hand: the service sets `LimitMEMLOCK=infinity` (VFIO counts the 64 MiB of
+pinned DMA memory against it) and `LimitRTPRIO=20`.
 
-```sh
-sudo ./tools/install-system-boot.sh
-sudo systemctl start gc573-native-system.service   # optional: start now
-```
+### Running by hand
 
-This copies the driver into root-owned `/usr/local/lib/gc573-native` and
-enables `gc573-native-system.service`, which rebuilds for new kernels, loads
-your saved mode and restores RGB. It never runs files from your checkout, so
-**rerun it after updating the source**. (`./install.sh --skip-deps` does
-steps 2–3 in one go.) A home directory unlocked only at login needs the
-[login-only setup](docs/unattended-probes.md#login-only-startup) instead.
+Stop the service first (`sudo systemctl stop gc573d.service`); only one
+process can hold the card. Run as your desktop user with a raised memlock
+limit, for example through `systemd-run` as `tools/probe.sh` does.
+`gc573d --mode MODE` starts in a mode without saving it, and `--bdf ADDRESS`
+selects the card. A daemon started by hand serves its control socket at
+`$XDG_RUNTIME_DIR/gc573/control.sock` and keeps its startup checkpoint in
+`~/.local/state/gc573`.
 
 ## Troubleshooting
 
-- **Headers missing or mismatched:** install headers for `uname -r`, or reboot into
-  the kernel matching your headers, then rebuild.
-- **`Key was rejected by service`:** see [Secure Boot](#secure-boot).
-- **Module in use:** close OBS, GC573 Preview and other capture apps. When a
-  mode change (including scaled mode at boot) needs to reload the driver, the
-  boot service briefly pauses WirePlumber and Fedora's `alsa-state` service,
-  which keep the audio device open. While a capture app has the card open, it
-  waits and retries, and the journal names that app. Don't force-remove the module.
-- **No video device / startup error:** check
-  `journalctl -u gc573-native-system.service -b --no-pager`. A missing HDMI
-  source alone should not prevent loading.
-- **Device present but no frames:** use a supported 1080p60 RGB8 SDR source with
-  HDCP off, and check `hdmi_ready`, `hdmi_waiting`, `hdmi_error` and
-  `input_present` in the status output below.
-- **No audio:** set the source to 48 kHz stereo PCM over HDMI, check its volume,
-  and use `hw:GC573,0` in OBS. Compressed and multichannel audio aren't supported.
+Start with the readiness check and the service log:
+
+```sh
+gc573d --check
+systemctl status gc573d.service --no-pager
+journalctl -u gc573d.service -b --no-pager
+gc573d status
+```
+
+`--check` prints one `ok:` or `problem:` line per item and never opens the
+device. Example on a system where the service has not run yet:
+
+```text
+ok: found the AVerMedia GC573 at 0000:05:00.0
+problem: 0000:05:00.0 is not bound to vfio-pci; run ./install.sh to bind it to vfio-pci
+ok: 0000:05:00.0 is in IOMMU group 16
+ok: 0000:04:00.0 shares IOMMU group 16 and is bound to pcieport, which VFIO accepts
+ok: this user can read and write /dev/vfio/vfio
+problem: /dev/vfio/16 does not exist; it appears once the card is bound to vfio-pci; run ./install.sh
+```
+
+- **No IOMMU group:** enable VT-d / AMD-Vi in the firmware setup; on Intel add
+  `intel_iommu=on` to the kernel command line.
+- **Another device in the IOMMU group:** the pre-start step refuses to bind
+  while a device other than a bridge on `pcieport` shares the group with a
+  driver VFIO does not accept. Move the card to another slot.
+- **Bound to `gc573_native`:** the old kernel module is still loaded. Rerun
+  `./install.sh` or reboot.
+- **Service starts but `daemon_state=stopped`:** `daemon_last_error` and the
+  journal say which startup step failed. A partly initialized card is refused
+  rather than reset blindly; a reboot gives a cold card.
+- **`daemon_state=waiting`:** startup is waiting for an HDMI signal and
+  retries by itself. Use a supported 1080p60 RGB8 SDR source with HDCP off,
+  and check `hdmi_ready`, `hdmi_waiting`, `hdmi_error` and `input_present`.
+- **No video/audio in applications:** check `pw_connected=1` in
+  `gc573d status` and that the nodes are listed by `pw-cli ls Node`. Before
+  login PipeWire is not running; the driver keeps retrying.
+- **No audio:** set the source to 48 kHz stereo PCM over HDMI and check its
+  volume. Compressed and multichannel audio aren't supported.
 
 Diagnostics (read-only):
 
 ```sh
-python3 app/gc573_control.py --status
-python3 tools/collect.py
+python3 app/gc573_control.py --status   # status as JSON
+python3 tools/collect.py                # PCI facts, IOMMU, daemon status and --check
 ```
 
-When reporting a build failure, include `uname -r`, `/etc/os-release` and the
-compiler error.
+When reporting a problem, include `uname -r`, `/etc/os-release`, the
+`tools/collect.py` output and the journal.
 
 ## Uninstall
 
 Close OBS, GC573 Preview and GC573 Control, then from the same checkout and account:
 
 ```sh
-./uninstall.sh                  # or --keep-settings to keep lighting preferences
+./uninstall.sh                  # or --keep-settings to keep lighting and mode preferences
 ```
 
-This removes the boot/login services, the loaded module, helper and sudoers rule,
-app launchers, saved settings and generated build files. It keeps shared packages
-(OBS, GTK, headers), OBS configuration, recordings and the source checkout.
-Card registers are not reset.
+This stops and removes `gc573d.service`, releases the card from vfio-pci,
+removes `/usr/local/bin/gc573d` and `/usr/local/lib/gc573`, app launchers,
+saved settings and generated build files, and any leftovers of a kernel-module
+installation. It keeps shared packages (OBS, GTK, PipeWire), OBS configuration,
+recordings and the source checkout. Card registers are not reset.
 
 ## Development
 
 ```sh
-./tools/test.sh                         # fault-injection, Python and shell tests
-./tools/build.sh 6.18.52-1-cachyos-lts  # build against another installed kernel
-v4l2-compliance -d /dev/video0          # close OBS first
+make                          # .build/gc573d
+./tools/test.sh               # protocol, daemon and Python tests; about a minute
+.build/gc573d --test-pattern  # colour bars and a 440 Hz tone on the same PipeWire nodes; no card needed
+tools/probe.sh identity       # one diagnostic step on the card (stops the service around it)
 ```
 
-V4L2 compliance on 0.43.0: 48 passed, zero failures, zero warnings. See
-[test evidence and version history](docs/testing.md), [capture modes](docs/modes.md),
-[protocol notes](docs/protocol.md), [development boot helper](docs/unattended-probes.md),
+The test pattern lets you try applications and the apps without the card.
+See [test evidence, probes and version history](docs/testing.md),
+[capture modes](docs/modes.md), [protocol and daemon notes](docs/protocol.md),
 [contributing](CONTRIBUTING.md) and [TODO](TODO.md).
+
+Source layout: `driver/` holds the portable register-protocol code (no kernel
+code); `daemon/` holds VFIO access (`vfio.c`), the capture/audio/LED engine
+(`engine.c`), card loading and the HDMI worker (`card.c`), status text
+(`status.c`), the checked startup sequence (`startup.c`), the PipeWire nodes
+(`pw.c`), the test pattern (`testsrc.c`), the control socket (`control.c`)
+and the command line (`main.c`). `app/` holds GC573 Control, GC573 Preview
+and the shared socket client.
 
 ## Credits and license
 

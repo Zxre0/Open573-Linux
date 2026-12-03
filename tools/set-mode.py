@@ -1,87 +1,71 @@
 #!/usr/bin/env python3
-"""Switch GC573 operating mode and save it for the installed startup service."""
+# SPDX-License-Identifier: GPL-2.0-only
+"""Switch the GC573 operating mode through the running gc573d driver.
+
+The driver saves an accepted mode for its next start. It needs no administrator rights.
+"""
 import argparse
-import os
 from pathlib import Path
-import subprocess
 import sys
 import time
 
-PROJECT = Path(__file__).resolve().parents[1]
-SYSTEM_UNIT = Path('/etc/systemd/system/gc573-native-system.service')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
+import gc573_client as client  # noqa: E402
+
+ACQUISITION_SECONDS = 30
 
 
-def check_acquisition(mode):
-    paths = list(Path('/sys/bus/pci/devices').glob('*/bringup_status'))
-    if len(paths) != 1:
-        raise RuntimeError('Expected exactly one loaded GC573 status node')
-    for _ in range(30):
-        data = dict(line.split('=', 1) for line in paths[0].read_text().splitlines() if '=' in line)
-        if ((data.get('passthrough_only') == '1') != (mode == 'passthrough') or
-                (data.get('scaled_capture') == '1') != (mode == 'scaled')):
+def check_acquisition(mode, status=client.status, sleep=time.sleep):
+    """Follow HDMI setup after the switch; raise if it stopped."""
+    for _ in range(ACQUISITION_SECONDS):
+        data = status()
+        if data.get('daemon_state') == 'stopped':
+            raise RuntimeError(data.get('daemon_last_error') or 'the driver stopped the card')
+        if data.get('daemon_busy') == 1 or 'input_present' not in data:
+            sleep(1)
+            continue
+        if (bool(data.get('passthrough_only')) != (mode == 'passthrough') or
+                bool(data.get('scaled_capture')) != (mode == 'scaled')):
             raise RuntimeError('Loaded mode does not match the requested mode')
         prefix = 'external' if mode == 'passthrough' else 'combined' if mode == 'scaled' else 'hdmi'
-        if int(data.get(prefix + '_error', '0')):
-            raise RuntimeError(f"HDMI setup stopped at phase {data.get(prefix + '_phase')}: "
+        if data.get(prefix + '_error', 0):
+            raise RuntimeError(f"stopped at phase {data.get(prefix + '_phase')}, "
                                f"error {data[prefix + '_error']}")
-        if data.get('external_active' if mode == 'passthrough' else 'hdmi_ready') == '1':
-            return
-        time.sleep(1)
-    print('Still waiting for HDMI acquisition; use the control app to check status.')
+        if data.get('external_active' if mode == 'passthrough' else 'hdmi_ready') == 1:
+            return True
+        sleep(1)
+    return False
 
 
-def write_mode(target, text):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix('.tmp')
-    temporary.write_text(text)
-    temporary.replace(target)
-
-
-def switch(selected, target):
-    if not SYSTEM_UNIT.exists():
-        # Development setup: the password-free helper loads the module.
-        subprocess.run([str(PROJECT / 'tools/auto-start.sh')],
-                       env=dict(os.environ, GC573_MODE=selected), check=True)
-        check_acquisition(selected)
-        write_mode(target, selected + '\n')
-        return
-    # The root-owned boot service loads the saved mode; restore the previous
-    # preference if the switch fails.
-    previous = target.read_text() if target.exists() else None
-    write_mode(target, selected + '\n')
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('mode', choices=client.MODES)
+    parser.add_argument('--no-wait', action='store_true',
+                        help='return once the driver accepted the mode')
+    args = parser.parse_args(argv)
+    if args.mode == 'passthrough':
+        print('Passthrough mode disables host video and audio capture.', flush=True)
+    print(f'Switching to {args.mode} mode; this can take up to a minute…', flush=True)
     try:
-        subprocess.run(['sudo', 'systemctl', 'restart', SYSTEM_UNIT.name], check=True)
-        check_acquisition(selected)
-    except BaseException:
-        if previous is None:
-            target.unlink(missing_ok=True)
-        else:
-            write_mode(target, previous)
-        raise
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('capture', 'scaled', 'passthrough'))
-    args = parser.parse_args()
-    if os.geteuid() == 0:
-        parser.error('Run as your desktop user; sudo is requested to reload the driver.')
-    print('Close OBS, GC573 Preview and other capture applications before switching. '
-          'Passthrough mode disables host video/audio capture.', flush=True)
-    active = subprocess.run(['systemctl', '--user', 'is-active', '--quiet', 'wireplumber']).returncode == 0
+        reply = client.set_mode(args.mode)
+    except (client.Unavailable, client.RequestFailed) as exc:
+        return f'Mode switch failed; the saved mode was not changed: {exc}'
+    if reply:
+        print(f'Saved {args.mode} mode; {reply.partition(":")[2].strip() or reply}. '
+              'Setup finishes by itself when the signal appears.')
+        return 0
+    print(f'Saved {args.mode} mode for the next start.', flush=True)
+    if args.no_wait:
+        return 0
     try:
-        if active:
-            subprocess.run(['systemctl', '--user', 'stop', 'wireplumber'], check=True)
-        target = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'gc573-control/mode'
-        switch(args.mode, target)
-        print(f'Saved {args.mode} mode for startup. HDMI acquisition continues in the background.')
-    finally:
-        if active:
-            subprocess.run(['systemctl', '--user', 'start', 'wireplumber'], check=True)
+        if not check_acquisition(args.mode):
+            print('Still waiting for HDMI acquisition; GC573 Control shows its progress.')
+    except client.Unavailable as exc:
+        return f'Lost contact with the driver after the switch: {exc}'
+    except RuntimeError as exc:
+        return f'{args.mode.capitalize()} mode is active, but HDMI setup failed: {exc}'
+    return 0
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-        sys.exit(f'Mode switch failed; preference was not updated: {exc}')
+    sys.exit(main())

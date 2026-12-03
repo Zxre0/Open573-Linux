@@ -1,78 +1,104 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""tools/set-mode.py as a client of the gc573d "mode" request."""
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
-import subprocess
-import tempfile
-from unittest import TestCase, mock
+import sys
+from unittest import TestCase, main
 
-spec = importlib.util.spec_from_file_location('mode', Path(__file__).resolve().parents[1] / 'tools/set-mode.py')
+from client_test import DaemonCase
+
+PROJECT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('mode', PROJECT / 'tools/set-mode.py')
 mode = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mode)
+LOADED = 'daemon_state=ready\ndaemon_busy=0\ninput_present=1\n'
 
 
-class ModeTest(TestCase):
+class AcquisitionTest(TestCase):
     def check(self, selected, reports):
-        with mock.patch.object(mode, 'Path') as path, mock.patch.object(mode.time, 'sleep'):
-            node = mock.Mock()
-            node.read_text.side_effect = reports
-            path.return_value.glob.return_value = [node]
-            mode.check_acquisition(selected)
-            return node.read_text.call_count
+        texts = iter(reports)
+        calls = []
+        status = lambda: (calls.append(1), mode.client.parse_status(LOADED + next(texts)))[1]
+        result = mode.check_acquisition(selected, status=status, sleep=lambda _s: None)
+        return result, len(calls)
 
     def test_waits_for_worker_then_succeeds(self):
         self.assertEqual(self.check('passthrough', [
             'passthrough_only=1\nexternal_active=0\nexternal_error=0',
-            'passthrough_only=1\nexternal_active=1\nexternal_error=0']), 2)
-        self.assertEqual(self.check('capture', ['hdmi_ready=1\nhdmi_error=0']), 1)
+            'passthrough_only=1\nexternal_active=1\nexternal_error=0']), (True, 2))
+        self.assertEqual(self.check('capture', ['hdmi_ready=1\nhdmi_error=0']), (True, 1))
 
-    def test_worker_failure_prevents_preference_save(self):
+    def test_busy_daemon_is_waited_for(self):
+        self.assertEqual(self.check('scaled', [
+            'daemon_busy=1', 'scaled_capture=1\nhdmi_ready=1\ncombined_error=0']), (True, 2))
+
+    def test_gives_up_quietly_after_the_wait(self):
+        self.assertEqual(self.check('capture', ['hdmi_ready=0'] * mode.ACQUISITION_SECONDS),
+                         (False, mode.ACQUISITION_SECONDS))
+
+    def test_worker_failure_is_reported(self):
         with self.assertRaisesRegex(RuntimeError, 'error -110'):
             self.check('passthrough', ['passthrough_only=1\nexternal_error=-110\nexternal_phase=2'])
+        with self.assertRaisesRegex(RuntimeError, 'IOMMU'):
+            self.check('capture', ['daemon_state=stopped\ndaemon_last_error=IOMMU disabled'])
 
     def test_wrong_loaded_mode_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, 'does not match'):
             self.check('passthrough', ['hdmi_ready=1\nhdmi_error=0'])
 
+    def test_no_privileged_steps_remain(self):
+        source = (PROJECT / 'tools/set-mode.py').read_text()
+        for word in ('sudo', 'systemctl', 'wireplumber', '/sys/'):
+            self.assertNotIn(word, source)
 
-class SwitchTest(TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.target = self.root / 'config/gc573-control/mode'
-        self.unit = self.root / 'gc573-native-system.service'
-        patches = [mock.patch.object(mode, 'SYSTEM_UNIT', self.unit),
-                   mock.patch.object(mode.subprocess, 'run'),
-                   mock.patch.object(mode, 'check_acquisition')]
-        self.run_, self.check = [p.start() for p in patches][1:]
-        for p in patches:
-            self.addCleanup(p.stop)
 
-    def test_system_service_restarts_with_saved_mode(self):
-        self.unit.write_text('')
-        self.run_.side_effect = lambda *a, **k: self.assertEqual(self.target.read_text(), 'scaled\n')
-        mode.switch('scaled', self.target)
-        self.run_.assert_called_once_with(
-            ['sudo', 'systemctl', 'restart', 'gc573-native-system.service'], check=True)
-        self.check.assert_called_once_with('scaled')
-        self.assertEqual(self.target.read_text(), 'scaled\n')
+class SwitchTest(DaemonCase):
+    def run_main(self, *arguments):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = mode.main(list(arguments))
+        return code, output.getvalue()
 
-    def test_system_service_failure_restores_previous_mode(self):
-        self.unit.write_text('')
-        self.target.parent.mkdir(parents=True)
-        self.target.write_text('capture\n')
-        self.check.side_effect = RuntimeError('error -110')
-        with self.assertRaises(RuntimeError):
-            mode.switch('passthrough', self.target)
-        self.assertEqual(self.target.read_text(), 'capture\n')
-        self.run_.side_effect = subprocess.CalledProcessError(1, 'sudo')
-        self.target.unlink()
-        with self.assertRaises(subprocess.CalledProcessError):
-            mode.switch('scaled', self.target)
-        self.assertFalse(self.target.exists())
+    def test_switch_then_follow_acquisition(self):
+        self.start_daemon({'mode': 'ok\n', 'status': LOADED + 'scaled_capture=1\nhdmi_ready=1\n'})
+        code, output = self.run_main('scaled')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.daemon.requests, ['mode scaled', 'status'])
+        self.assertIn('Saved scaled mode', output)
 
-    def test_helper_setup_saves_only_after_success(self):
-        self.run_.side_effect = lambda *a, **k: self.assertFalse(self.target.exists())
-        mode.switch('passthrough', self.target)
-        self.assertEqual(self.run_.call_args.kwargs['env']['GC573_MODE'], 'passthrough')
-        self.assertTrue(str(self.run_.call_args.args[0][0]).endswith('tools/auto-start.sh'))
-        self.assertEqual(self.target.read_text(), 'passthrough\n')
+    def test_waiting_reply_succeeds_without_polling(self):
+        self.start_daemon({'mode': 'ok waiting: waiting for the HDMI signal\n'})
+        code, output = self.run_main('passthrough')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.daemon.requests, ['mode passthrough'])
+        self.assertIn('disables host video and audio capture', output)
+        self.assertIn('waiting for the HDMI signal', output)
+
+    def test_refused_switch_fails_with_reason(self):
+        self.start_daemon({'mode': 'error: the test pattern has no modes\n'})
+        code, _output = self.run_main('experimental-144hz', '--no-wait')
+        self.assertIn('saved mode was not changed: the test pattern has no modes', code)
+
+    def test_setup_error_after_switch(self):
+        self.start_daemon({'mode': 'ok\n', 'status': LOADED + 'hdmi_error=-110\nhdmi_phase=3\n'})
+        code, _output = self.run_main('capture')
+        self.assertIn('Capture mode is active, but HDMI setup failed: stopped at phase 3, error -110', code)
+
+    def test_daemon_not_running(self):
+        self.start_daemon({})
+        self.daemon.close()
+        self.daemon.path.unlink()
+        code, _output = self.run_main('capture')
+        self.assertIn('gc573d) is not running', code)
+
+    def test_unknown_mode_is_a_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            mode.main(['fast'])
+        self.assertEqual(caught.exception.code, 2)
+
+
+if __name__ == '__main__':
+    main()

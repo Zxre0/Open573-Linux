@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""A local GC573 video/audio preview window for desktop screen sharing."""
+"""A local GC573 video/audio preview window for desktop screen sharing.
+
+Video and audio come from the PipeWire nodes gc573d publishes; status comes
+from its control socket, read on a background thread.
+"""
 import argparse
-from pathlib import Path
+import re
 import sys
 import threading
 import time
 
-from gc573_control import discover, parse_status
+import gc573_client as client
 from gc573_discord import DiscordPresence
+
+VIDEO_NODE = 'gc573_video'
+AUDIO_NODE = 'gc573_audio'
+VIDEO_ELEMENTS = ('pipewiresrc', 'appsink')
+AUDIO_ELEMENTS = ('pulsesrc', 'pulsesink', 'audioconvert', 'audioresample', 'volume')
 
 
 class LatestFrame:
@@ -71,11 +80,74 @@ def preview_format(values, prefer_native=True):
     return (1280, 720, 60) if values.get('input_width') == 1280 else (1920, 1080, 60)
 
 
-def audio_device(status, root=Path('/sys/class/sound')):
-    for card in sorted(root.glob('card[0-9]*')):
-        if (card / 'device').resolve() == status.parent.resolve():
-            return f'hw:{card.name[4:]},0'
+def video_pipeline(width, height, fps):
+    # One copied frame at a time: appsink keeps only the newest buffer.
+    # BGR is the card's own layout; the 32-bit formats let the preview join
+    # a stream another application (OBS uses BGRx) already negotiated.
+    rate = fps if isinstance(fps, str) else f'{fps}/1'
+    return (f'pipewiresrc name=camera target-object={VIDEO_NODE} client-name=gc573-preview ! '
+            f'video/x-raw,format={{ BGR, BGRx, BGRA }},width={width},height={height},framerate={rate} ! '
+            'appsink name=frames emit-signals=true max-buffers=1 drop=true '
+            'sync=false enable-last-sample=false')
+
+
+def audio_pipeline():
+    # PipeWire's PulseAudio server names the source after the node. Audio
+    # stays off pipewiresrc/pipewiresink: with GStreamer 1.28 and PipeWire
+    # 1.6, a pipewiresink playback pipeline hung when stopped and stalled
+    # the video pipeline that shares its PipeWire connection.
+    # "GC573 Preview" is the name Discord and volume mixers show.
+    return (f'pulsesrc name=console device={AUDIO_NODE} client-name="GC573 Preview" '
+            'buffer-time=40000 latency-time=10000 ! '
+            'audio/x-raw,format=S16LE,rate=48000,channels=2 ! '
+            'audioconvert ! audioresample ! volume name=volume ! '
+            'pulsesink client-name="GC573 Preview" buffer-time=40000 latency-time=10000')
+
+
+def shared_format(values):
+    """(width, height, "num/den") of a video stream another client already
+    runs, which a second consumer has to match, else None."""
+    size = values.get('pw_video_width'), values.get('pw_video_height')
+    rate = str(values.get('pw_video_rate', ''))
+    if (values.get('pw_video_running') == 1 and size in ((1920, 1080), (1280, 720), (2560, 1440))
+            and re.fullmatch(r'[1-9][0-9]*/[1-9][0-9]*', rate)):
+        return size + (rate,)
     return None
+
+
+def plan(values, error, prefer_native=True, streaming=False, joined=None):
+    """What the preview should do for one status poll.
+
+    Returns ('stop', message, status) to show a message without capture,
+    ('keep', message, status) to leave any running capture alone, or
+    ('run', size, None) to capture SIZE = (width, height, fps).
+    STREAMING says whether the preview's own capture is running; JOINED is
+    the format it adopted from another client's stream, if it did. The
+    status cannot tell the preview's own stream from another client's, so a
+    joined format is kept while the stream still shows it.
+    """
+    if isinstance(error, client.NoAnswer):
+        # Busy with a mode switch; PipeWire streams carry over afterwards.
+        return 'keep', str(error), 'The GC573 driver is busy'
+    if values is None:
+        return 'stop', str(error or client.NOT_RUNNING), 'Waiting for the GC573 driver'
+    if values.get('pw_connected') == 0:
+        return 'stop', 'The GC573 driver is not connected to PipeWire yet.', 'Waiting for PipeWire'
+    shared = shared_format(values)
+    if shared and (not streaming or shared == joined):
+        return 'run', shared, None
+    if values.get('daemon_state') == 'test-pattern':
+        return 'run', (1920, 1080, 60), None
+    summary = client.describe(values)
+    if summary and values.get('daemon_busy') == 1:
+        # Startup holds the card; PipeWire streams carry over when it is done.
+        return 'keep', summary[0], summary[1]
+    if summary:
+        return 'stop', summary[0] + '\n' + summary[1], summary[0]
+    problem = capture_problem(values)
+    if problem:
+        return 'stop', problem, 'No supported capture signal'
+    return 'run', preview_format(values, prefer_native), None
 
 
 def run_gui(args):
@@ -87,11 +159,10 @@ def run_gui(args):
     gi.require_version('GstVideo', '1.0')
     from gi.repository import Gtk, Gdk, GLib, Gst, GstApp, GstVideo
     Gst.init(None)
-    missing = [name for name in ('v4l2src', 'appsink', 'alsasrc', 'pulsesink',
-                                 'audioconvert', 'audioresample', 'volume')
-               if not Gst.ElementFactory.find(name)]
+    missing = [name for name in VIDEO_ELEMENTS if not Gst.ElementFactory.find(name)]
     if missing:
         raise RuntimeError('Missing GStreamer plugins: ' + ', '.join(missing) + '. Rerun ./install.sh or see the README manual install dependencies.')
+    missing_audio = [name for name in AUDIO_ELEMENTS if not Gst.ElementFactory.find(name)]
 
     class Preview(Gtk.Application):
         def __init__(self):
@@ -102,13 +173,14 @@ def run_gui(args):
             self.rendered = 0
             self.last_frame = 0
             self.want_running = True
-            self.audio_enabled = not args.mute
+            self.audio_enabled = not args.mute and not missing_audio
             self.audio_failed = False
             self.audio_message = ''
-            self.active_device = None
             self.active_size = None
+            self.joined = None
             self.sources = []
             self.presence = None
+            self.poller = None
 
         def do_activate(self):
             if self.get_active_window():
@@ -127,6 +199,10 @@ def run_gui(args):
             self.header.pack_start(self.pause)
             self.sound = Gtk.ToggleButton(label='Sound', active=self.audio_enabled)
             self.sound.connect('toggled', self.toggle_audio)
+            if missing_audio:
+                self.sound.set_sensitive(False)
+                self.sound.set_tooltip_text('Sound needs the GStreamer plugins ' + ', '.join(missing_audio) +
+                                            ' (gst-plugins-good). Rerun ./install.sh.')
             self.header.pack_start(self.sound)
             self.volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
             self.volume.set_size_request(100, -1)
@@ -142,7 +218,8 @@ def run_gui(args):
             help_text = Gtk.Label(label='In Discord, join your call and choose Share Your Screen.\n'
                                  'Select the GC573 Preview window in the screen picker.\n'
                                  'If offered, enable sound and select GC573 Preview audio.\n\n'
-                                 'Keep this app running. Close OBS while using this preview.\n'
+                                 'Keep this app running. OBS can capture at the same time\n'
+                                 'when it uses the same resolution as this preview.\n'
                                  'Sound sharing depends on your Discord client.\n'
                                  'The app does not join calls or start sharing for you.')
             help_text.set_margin_top(18)
@@ -179,9 +256,12 @@ def run_gui(args):
             keys = Gtk.EventControllerKey()
             keys.connect('key-pressed', self.key)
             self.win.add_controller(keys)
-            self.sources = [GLib.timeout_add(16, self.draw), GLib.timeout_add(500, self.poll)]
+            self.sources = [GLib.timeout_add(16, self.draw)]
             self.win.present()
-            self.poll()
+            # Status is read on a worker thread and handed to the main loop.
+            self.poller = client.StatusPoller(
+                lambda values, error: GLib.idle_add(self.status_arrived, values, error),
+                interval=0.5).start()
             if args.smoke_seconds:
                 self.sources.append(GLib.timeout_add_seconds(args.smoke_seconds, self.smoke_done))
 
@@ -202,7 +282,7 @@ def run_gui(args):
             self.pause.set_label('Pause' if self.want_running else 'Resume')
             if not self.want_running:
                 self.stop()
-            self.poll()
+            self.refresh()
 
         def toggle_audio(self, button):
             self.audio_enabled = button.get_active()
@@ -210,7 +290,7 @@ def run_gui(args):
             self.audio_message = ''
             if not self.audio_enabled:
                 self.stop_pipeline('audio')
-            self.poll()
+            self.refresh()
 
         def set_volume(self, scale):
             if self.audio:
@@ -228,12 +308,13 @@ def run_gui(args):
                 if kind == 'audio':
                     self.stop_pipeline('audio')
                     self.audio_failed = True
-                    self.audio_message = 'Audio unavailable — close other audio capture apps; toggle Sound to retry.'
+                    self.audio_message = 'Audio unavailable — toggle Sound to retry.'
                 else:
                     self.stop()
                     self.want_running = False
                     self.pause.set_label('Retry')
-                    self.show_message('Could not capture video. Close OBS or other capture apps, then press Retry.')
+                    self.show_message('Could not receive video from the GC573. If OBS is capturing at another '
+                                      'resolution, match it or close OBS, then press Retry.')
                     self.status.set_text(error.message)
             elif message.type == Gst.MessageType.LATENCY:
                 pipeline = self.audio if kind == 'audio' else self.video
@@ -250,10 +331,11 @@ def run_gui(args):
             if not ok:
                 return Gst.FlowReturn.ERROR
             try:
-                # Copy before the driver reuses its mmap buffer. GTK texture creation
+                # Copy before PipeWire reuses its buffer. GTK texture creation
                 # stays on the main thread; replacing this slot drops stale frames.
                 data = GLib.Bytes.new(mapped.data)
-                self.frames.put((info.width, info.height, info.stride[0], data))
+                packed = info.finfo.format == GstVideo.VideoFormat.BGR
+                self.frames.put((info.width, info.height, info.stride[0], data, packed))
             finally:
                 buffer.unmap(mapped)
             return Gst.FlowReturn.OK
@@ -261,8 +343,9 @@ def run_gui(args):
         def draw(self):
             frame = self.frames.take()
             if frame is not None and self.video:
-                width, height, stride, data = frame
-                texture = Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.B8G8R8, data, stride)
+                width, height, stride, data, packed = frame
+                layout = Gdk.MemoryFormat.B8G8R8 if packed else Gdk.MemoryFormat.B8G8R8X8
+                texture = Gdk.MemoryTexture.new(width, height, layout, data, stride)
                 self.picture.set_paintable(texture)
                 self.message.set_visible(False)
                 self.last_frame = time.monotonic()
@@ -279,100 +362,123 @@ def run_gui(args):
             setattr(self, kind, None)
             if pipeline:
                 pipeline.get_bus().remove_signal_watch()
-                pipeline.set_state(Gst.State.NULL)
+                self.change_state(pipeline, Gst.State.NULL, kind)
+
+        def change_state(self, pipeline, state, kind):
+            # Never on the GTK main loop: pipewiresrc can wait inside a state
+            # change for as long as PipeWire does not settle the format (seen
+            # while another client held the node in a different format).
+            def run():
+                if (pipeline.set_state(state) == Gst.StateChangeReturn.FAILURE and
+                        state == Gst.State.PLAYING):
+                    GLib.idle_add(self.start_failed, pipeline, kind)
+            threading.Thread(target=run, name=f'gc573-{kind}-state', daemon=True).start()
+
+        def start_failed(self, pipeline, kind):
+            if getattr(self, kind) is not pipeline:
+                return GLib.SOURCE_REMOVE  # already replaced or stopped
+            if kind == 'audio':
+                self.stop_pipeline('audio')
+                self.audio_failed = True
+                self.audio_message = 'Audio could not start. Toggle Sound to retry.'
+            else:
+                self.stop()
+                self.want_running = False
+                self.pause.set_label('Retry')
+                self.show_message('Could not start the PipeWire video stream. Press Retry.')
+            return GLib.SOURCE_REMOVE
 
         def stop(self):
             self.stop_pipeline('audio')
             self.stop_pipeline('video')
             self.frames.take()
-            self.active_device = self.active_size = None
+            self.active_size = self.joined = None
             self.last_frame = 0
             self.audio_failed = False
             self.audio_message = ''
 
-        def start_video(self, device, width, height, fps):
+        def start_video(self, width, height, fps):
             self.capture_rate = FrameRate()
-            self.video = Gst.parse_launch(
-                f'v4l2src name=camera io-mode=mmap do-timestamp=true ! '
-                f'video/x-raw,format=BGR,width={width},height={height},framerate={fps}/1 ! '
-                'appsink name=frames emit-signals=true max-buffers=1 drop=true '
-                'sync=false enable-last-sample=false')
-            self.video.get_by_name('camera').set_property('device', str(device))
+            self.video = Gst.parse_launch(video_pipeline(width, height, fps))
             self.video.get_by_name('frames').connect('new-sample', self.sample)
             self.watch(self.video, 'video')
-            self.active_device, self.active_size = device, (width, height, fps)
+            self.active_size = (width, height, fps)
             self.last_frame = time.monotonic()
-            if self.video.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-                self.stop()
-                raise RuntimeError('Could not start capture. Close OBS and press Retry.')
+            self.change_state(self.video, Gst.State.PLAYING, 'video')
 
-        def start_audio(self, device):
-            self.audio = Gst.parse_launch(
-                'alsasrc name=console buffer-time=40000 latency-time=10000 ! '
-                'audio/x-raw,format=S16LE,rate=48000,channels=2 ! '
-                'audioconvert ! audioresample ! volume name=volume ! '
-                'pulsesink client-name="GC573 Preview" buffer-time=40000 latency-time=10000')
-            self.audio.get_by_name('console').set_property('device', device)
+        def start_audio(self):
+            self.audio = Gst.parse_launch(audio_pipeline())
             self.set_volume(self.volume)
             self.watch(self.audio, 'audio')
-            if self.audio.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-                self.stop_pipeline('audio')
-                self.audio_failed = True
-                self.audio_message = 'Audio could not start. Toggle Sound to retry.'
+            self.change_state(self.audio, Gst.State.PLAYING, 'audio')
 
-        def poll(self):
+        def refresh(self):
+            self.show_paused()
+            if self.poller:
+                self.poller.refresh()
+
+        def show_paused(self):
+            if not self.want_running and self.pause.get_label() != 'Retry':
+                self.show_message('Preview paused')
+                self.status.set_text('Resume to view your console')
+
+        def status_arrived(self, values, error):
+            if not self.poller:
+                return GLib.SOURCE_REMOVE  # closed while this result was queued
             try:
-                if not self.want_running:
-                    if self.pause.get_label() != 'Retry':
-                        self.show_message('Preview paused')
-                        self.status.set_text('Resume to view your console')
-                    return True
-                devices = discover()
-                if len(devices) != 1:
-                    self.stop()
-                    self.show_message('Connect one GC573 with the native driver loaded.')
-                    self.status.set_text('Waiting for capture card')
-                    return True
-                device, status = devices[0]
-                values = parse_status(status.read_text())
-                problem = capture_problem(values)
-                if problem:
-                    self.stop()
-                    self.show_message(problem)
-                    self.status.set_text('No supported capture signal')
-                    return True
-                size = preview_format(values, not args.limit_1080p)
-                if self.video and (self.active_device != device or self.active_size != size):
-                    self.stop()
-                if not self.video:
-                    self.start_video(device, *size)
-                if self.audio_enabled and not self.audio and not self.audio_failed:
-                    source = audio_device(status)
-                    if source:
-                        self.start_audio(source)
-                    else:
-                        self.audio_failed = True
-                        self.audio_message = 'No GC573 audio device found'
-                if time.monotonic() - self.last_frame > 3:
-                    self.show_message('Waiting for video frames…')
-                sound = self.audio_message or ('Sound on' if self.audio else 'Sound off')
-                input_fps = values.get('input_fps_milli', 0) / 1000
-                capture_fps = min(input_fps, values.get('capture_fps_limit', 60))
-                measured = self.capture_rate.update(values.get('capture_frames', 0), time.monotonic())
-                cadence = f'{measured:.1f} fps captured' if measured is not None else f'up to {capture_fps:.2f} fps'
-                source = f"HDMI {values['input_width']} × {values['input_height']} · {input_fps:.2f} Hz"
-                self.status.set_text(f'{source}  →  Preview {size[0]} × {size[1]} · {cadence} · {sound}')
-            except (OSError, RuntimeError, GLib.Error) as exc:
+                self.apply_status(values, error)
+            except (RuntimeError, GLib.Error) as exc:
                 self.stop()
                 self.want_running = False
                 self.pause.set_label('Retry')
                 self.show_message(str(exc))
-            return True
+            return GLib.SOURCE_REMOVE
+
+        def apply_status(self, values, error):
+            if not self.want_running:
+                self.show_paused()
+                return
+            streaming = self.video is not None
+            action, detail, note = plan(values, error, not args.limit_1080p, streaming, self.joined)
+            if action == 'keep':
+                if not self.video:
+                    self.show_message(detail)
+                self.status.set_text(note)
+                return
+            if action == 'stop':
+                self.stop()
+                self.show_message(detail)
+                self.status.set_text(note)
+                return
+            size = detail
+            if self.video and self.active_size != size:
+                self.stop()
+            if not self.video:
+                self.start_video(*size)
+                self.joined = size if size == shared_format(values) else None
+            if self.audio_enabled and not self.audio and not self.audio_failed:
+                self.start_audio()
+            if time.monotonic() - self.last_frame > 3:
+                self.show_message('Waiting for video frames…')
+            sound = self.audio_message or ('Sound on' if self.audio else
+                                           'No sound: GStreamer pulse plugins missing' if missing_audio else 'Sound off')
+            if values.get('daemon_state') == 'test-pattern':
+                self.status.set_text(f'Test pattern  →  Preview {size[0]} × {size[1]} · {sound}')
+                return
+            input_fps = values.get('input_fps_milli', 0) / 1000
+            capture_fps = min(input_fps, values.get('capture_fps_limit', 60))
+            measured = self.capture_rate.update(values.get('capture_frames', 0), time.monotonic())
+            cadence = f'{measured:.1f} fps captured' if measured is not None else f'up to {capture_fps:.2f} fps'
+            source = f"HDMI {values['input_width']} × {values['input_height']} · {input_fps:.2f} Hz"
+            self.status.set_text(f'{source}  →  Preview {size[0]} × {size[1]} · {cadence} · {sound}')
 
         def close(self, *_args):
             for source in self.sources:
                 GLib.source_remove(source)
             self.sources = []
+            if self.poller:
+                self.poller.stop()
+                self.poller = None
             self.stop()
             if self.presence:
                 self.presence.stop()

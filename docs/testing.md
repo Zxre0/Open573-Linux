@@ -1,10 +1,149 @@
 # Validation
 
-## Test environment
+## Status of the userspace driver (0.48.0)
 
-The hardware test system runs **CachyOS Linux, rolling release, x86_64**, with
+`gc573d` 0.48.0 **has not been run on the real card yet**. It was verified
+without hardware only:
+
+- `tools/test.sh`: the register-protocol tests, the daemon unit tests against
+  fakes and a simulated FPGA, Python tests and shell checks (below).
+- `gc573d --test-pattern` through a live PipeWire 1.6: GStreamer
+  `pipewiresrc` captured the video node at 1080p60 and 1440p120, and the
+  audio node was recorded. In that testing a `pipewiresrc` consumer stalled
+  after a mid-stream size change while a plain PipeWire consumer did not, and
+  GStreamer `pipewiresink` hung on shutdown (GC573 Preview therefore plays
+  audio through `pulsesink`).
+- `gc573d --check` on the test PC (CachyOS, kernel `7.3.7-2-cachyos-eac`)
+  found the card at `0000:05:00.0` in IOMMU group 16, shared only with a
+  bridge on `pcieport`.
+
+OBS has not been tested with the PipeWire nodes; that its PipeWire camera
+source accepts BGRx/BGRA was checked by reading the OBS source only.
+
+Every hardware result further down was measured with the kernel-module
+driver (0.40–0.47). The register sequences are unchanged, so those results
+describe the protocol code, but they are not results for `gc573d` until the
+[first hardware run](#first-hardware-run-checklist) repeats them.
+
+## Automated tests
+
+`tools/test.sh` builds `gc573d` with `make`, then runs, with
+AddressSanitizer and UndefinedBehaviorSanitizer:
+
+- the register-protocol harnesses `tests/*_test.c` against `driver/*.c`. The
+  fake I/O harnesses exercise failure at transfer boundaries, stale completion
+  flags, readback mismatches, timeouts, cleanup, bank/address guards,
+  DMA-related bounds and original LED-program generation;
+- the daemon unit tests `tests/daemon/*_test.c`, each against a fake (no card,
+  no PipeWire): the control socket (`control_test`), VFIO helpers such as card
+  discovery, IOMMU-group checks, link bandwidth and the IOVA allocator
+  (`vfio_test`), the status text (`status_test`), the capture/audio/LED engine
+  against a simulated FPGA (`engine_test`), startup sequencing and the
+  checkpoint (`startup_test`), and the card lifecycle with the real and a
+  stand-in engine (`card_test`, `card_stub_test`);
+- `python3 -m unittest discover -s tests -p '*_test.py'`: apps, socket client,
+  mode tool, diagnostics, installer/uninstaller and `vfio-bind` against a
+  simulated filesystem;
+- `bash -n` on every shell script, and shellcheck when installed.
+
+It needs no card and no root and takes about a minute. CI (GitHub Actions,
+Ubuntu 24.04) installs `build-essential pkg-config libpipewire-0.3-dev
+python3 shellcheck` and runs `tools/test.sh`. Neither has a PCI card attached.
+The fakes do not simulate an entire HDMI source or establish analog
+calibration quality. Do not describe compilation, simulated hardware or
+period interrupts as proof of working video/audio content.
+
+`tests/daemon/pw_demo.c` is a manual PipeWire demo (it publishes the test
+source through `pw.c` and can swap sources, force renegotiation or inject
+errors); `tools/test.sh` does not run it.
+
+## Test pattern
+
+`gc573d --test-pattern` needs no card: it publishes moving colour bars with a
+frame counter and a quiet 440 Hz tone on the same `gc573_video` and
+`gc573_audio` nodes (1280×720 and 1920×1080 up to 60 fps, 2560×1440 up to
+120 fps). `gc573d status` then reports `daemon_state=test-pattern` and the
+`pw_*` lines; `mode` requests are refused. Stop the service first if it is
+running, or run the pattern on a machine without the card.
+
+## Diagnostic probes
+
+`gc573d --probe NAME` runs one diagnostic step on the card, prints its
+key=value status text and exits. It replaces the kernel-module era
+`tools/load-probe.sh --NAME` and its module parameters. Only one process can
+hold the card, so stop the service first; `tools/probe.sh NAME` does that for
+you (and restarts it), runs the probe as your user with the service's limits
+and `/run/gc573` state through `systemd-run`, and saves the output in
+`reports/probe-*.log`.
+
+Probe names (from `daemon/startup.c`): `identity`, `board-state`,
+`fpga-status`, `i2c-id`, `i2c-layout`, `block-id`, `gpio-prepare`,
+`receiver-id`, `receiver-status`, `receiver-write-test`, `receiver-init`,
+`receiver-calibrate`, `receiver-clock`, `receiver-timing`,
+`receiver-edid-read`, `receiver-edid-configure`, `receiver-input`,
+`receiver-video`, `receiver-output`, `splitter-id`, `splitter-startup`,
+`splitter-prepare`, `splitter-clock`, `splitter-timing`, `splitter-map`,
+`splitter-rx-calibrate`, `splitter-rx-setup`, `splitter-rx-finish`,
+`splitter-tx-prepare`, `splitter-tx-ports`, `splitter-tx-initialize`,
+`splitter-tx-finish`, `splitter-link-status`, `splitter-input`,
+`splitter-edid-read`, `splitter-edid-enable`, `splitter-port1-activate`,
+`splitter-port1-clock`, `splitter-port1-setup`, `splitter-port1-output`,
+`splitter-port2-activate`, `splitter-port2-output`, `sink-edid`,
+`capture-once`, `capture-profile`.
+
+`identity`, `board-state` and `fpga-status` only read registers. Many of the
+others write to the receiver or splitter, and those changes stay after the
+probe; the probe then prints a note saying so. Probes do not update the
+startup checkpoint, so after a writing probe the next service start may refuse
+the card as partially initialized; a reboot gives a cold card again. While
+the service runs, a probe cannot open the card (its VFIO group is in use).
+
+## First hardware run checklist
+
+Do this on the first run of `gc573d` with the card, and record the results here.
+
+1. Before installing: `make && .build/gc573d --check`. Expect `ok:` for the
+   card and IOMMU group; the vfio-pci binding and `/dev/vfio/GROUP` problems
+   are expected until the service has run once.
+2. `./install.sh` (or `./install.sh --skip-deps`). It ends with the service
+   status and `gc573d --check` as the service runs it; all lines should be `ok:`.
+3. After the first start, read `journalctl -u gc573d.service -b --no-pager` and
+   `gc573d status`. Note `daemon_state`, `daemon_result` and
+   `daemon_last_error`; whether the card was treated as cold (full checked
+   start) or initialized; anything vfio-pci logged about a reset
+   (`journalctl -k`); and whether interrupts arrive (MSI-X or MSI).
+4. With a 1080p60 RGB8 SDR source: `hdmi_ready=1`, `input_present`, and
+   `capture_error=0`. Check HDMI OUT picture.
+5. `gst-launch-1.0 pipewiresrc target-object=gc573_video ! videoconvert !
+   autovideosink`, then GC573 Preview, then OBS's PipeWire camera source.
+   Compare `pw_video_fps` and `pw_video_frames` with the input rate; check
+   `capture_guard_ok=1`, `capture_error=0` and `pw_video_dropped`.
+6. Audio: record from `gc573_audio` for a minute; check for dropouts and
+   `pw_audio_overruns`, `pw_audio_underruns`, `pw_audio_resyncs`,
+   `audio_guard_errors` and `audio_nonzero_bytes`.
+7. Note `start_read_max_us` and `start_read_late` at idle and under CPU load.
+8. RGB from GC573 Control and `gc573d rgb`, during capture.
+9. Mode switches: `gc573d mode scaled`, `passthrough`, back to `capture`, with
+   an application holding the video node open.
+10. `sudo systemctl restart gc573d.service`, then repeat step 3. This is where
+    a vfio-pci reset on close and open would show: check whether HDMI
+    passthrough blips and whether startup takes the short path, the full
+    path, or refuses the card.
+11. Reboot and repeat steps 3–4 (cold start from boot, with the saved mode).
+12. `./uninstall.sh`, and check that `lspci -k` shows the card with no driver.
+
+## Kernel-module driver history (0.40–0.47)
+
+Everything in this section was measured with the out-of-tree kernel module
+`gc573_native`, which exposed a V4L2 video device and an ALSA card and was
+loaded and probed with scripts that no longer exist. It is kept as evidence
+for the shared register sequences.
+
+### Test environment
+
+The hardware test system ran **CachyOS Linux, rolling release, x86_64**, with
 OBS Studio **32.2.2**, Python **3.14.7**, PyGObject **3.56.3**, GTK **4.22.5**
-and v4l-utils **1.32.0**. The main kernel build uses Clang/LLVM **22.1.8**.
+and v4l-utils **1.32.0**. The kernel module was built with Clang/LLVM **22.1.8**.
 These are recorded versions, not requirements.
 
 | Kernel release | Validation |
@@ -14,15 +153,15 @@ These are recorded versions, not requirements.
 | `6.18.52-1-cachyos-lts` | Module compilation tested with GCC; no runtime claim for this kernel |
 | `7.2.11-200.fc44.x86_64` (Fedora 44) | Tested and working after manual install; module built with GCC 16.2.1 at commit `286b4b9` |
 
-Ubuntu CI builds against `6.8.0-142-generic` headers and runs the
-hardware-independent tests; that is not hardware validation.
+CI then built the module against Ubuntu `6.8.0-142-generic` headers; that was
+not hardware validation either.
 
 The PCIe link matters for higher modes: the card is specified for Gen 2 ×4 and
 the test PC negotiates Gen 2 ×4 (earlier 1080p60 tests used ×2). Native
 1440p120 BGR24 transfers about 1.33 GB/s of video payload; the driver checks the
 narrowest upstream link and keeps the 1080p60 limit on Gen2 ×2.
 
-## Hardware verified
+### Hardware verified
 
 On one GC573 with FPGA `20201015`, board `57300102`, CachyOS 7.2.6:
 
@@ -47,7 +186,7 @@ On one GC573 with FPGA `20201015`, board `57300102`, CachyOS 7.2.6:
 Private recordings and raw logs stay in ignored `reports/`. They may contain
 personal desktop content and are intentionally absent from this repository.
 
-## Subsequent non-silent audio evidence
+### Subsequent non-silent audio evidence
 
 A local OBS recording at 18:59:54 contains 30.3 seconds of 48 kHz stereo audio
 alongside video. Decoded channel peaks were -34.10 and -33.69 dBFS, RMS levels
@@ -62,7 +201,7 @@ Version 0.41.1 compiles bounded 720p/1080p geometry and source-change events.
 720p source has been captured on hardware yet. The host negotiates PCIe Gen 2
 x2 despite the card's x4 capability; the immediate upstream port advertises x2.
 
-## TX2 output investigation (0.42.0)
+### TX2 output investigation (0.42.0)
 
 The user reported that HDMI OUT had no picture. A new splitter snapshot showed
 TX1 `0x9f`, TX2 `0x17`, and TX0/TX3 `0x14`. The new port-2 activation and output
@@ -84,7 +223,7 @@ and output, and 327 failure positions in automatic startup. It checks that TX1
 registers remain unchanged, absent sinks cause no chip writes, and already
 active TX2 output is preserved without reprogramming.
 
-## User confirmation (2026-09-22, 0.42.0)
+### User confirmation (2026-09-22, 0.42.0)
 
 The user reports that RGB and signal-loss recovery work great and passthrough
 latency is really good. This confirms observed operation on the current setup.
@@ -92,7 +231,7 @@ The exact signal-loss method, individual lighting modes tested, and a numerical
 latency measurement were not supplied. The report does not establish recovery
 for every source resolution or external-display hotplug scenario.
 
-## Reboot startup correction (2026-09-22)
+### Reboot startup correction (2026-09-22)
 
 The login unit ran after reboot but stopped at TX1 output preflight with
 `splitter_video_error=-67`, phase 1, and zero chip writes. Activation had
@@ -108,15 +247,13 @@ waits retried after 10 seconds. It is enabled and started successfully on the
 current machine. The user subsequently confirmed automatic loading works after
 reboot with the corrected code. Full power-off/power-on testing remains separate.
 
-## Still required
+### Still required
 
 - Known reference stereo HDMI PCM for channel order, source-relative levels and A/V sync.
 - Full power-off/startup followed by login, rather than a prepared-state restart.
 - Documented cable/source-power recovery, source mode changes, additional formats and suspend/resume.
 - HDMI OUT audio and numerical passthrough latency measurement.
 - Independent testing on other boards and kernel distributions.
-
-## Automated tests
 
 ### Deferred HDMI startup (0.43.0, 2026-09-24)
 
@@ -171,30 +308,7 @@ OBS reopened the existing scene with 1080p59.94 video and stereo 48 kHz audio;
 saved solid-green lighting was restored. This is a recovery test on the current
 boot, not validation of another fresh boot with the fix installed.
 
-### Test commands
-
-`tools/test.sh` runs the C protocol harnesses with AddressSanitizer and
-UndefinedBehaviorSanitizer, Python unit tests and shell syntax checks. The fake
-I/O harnesses exercise failure at transfer boundaries, stale completion flags,
-readback mismatches, timeouts, cleanup, bank/address guards, DMA-related bounds
-and original LED-program generation. They do not simulate an entire HDMI source
-or establish analog calibration quality.
-
-Use `tools/build.sh` with matching headers to compile the kernel module. CI
-compiles against distribution headers and runs these userspace tests. It has no
-PCI card attached. Do not describe compilation or period interrupts as proof of
-working video/audio content.
-
-## Installation scripts
-
-The install/uninstall tests run in a temporary filesystem with simulated package,
-service and privilege boundaries. They cover build failure before helper activation,
-installation order, absent login units, repeatable removal, busy-module refusal,
-WirePlumber restoration on failure, settings retention, symlink targets and
-preservation of recordings/backups. They do not uninstall the working test PC or
-claim a fresh installation on every supported package manager.
-
-## Experimental high-rate HDMI OUT (0.44.0, 2026-09-24)
+### Experimental high-rate HDMI OUT (0.44.0, 2026-09-24)
 
 Test platform: CachyOS, kernel `7.2.6-1-cachyos`, the same GC573 and PS5 with
 HDCP disabled. The external display supplied 512 bytes of checksum-valid EDID.
@@ -227,7 +341,7 @@ injected transaction; an unknown controller state prevents restoration writes.
 The existing capture/HDMI tests remain in the full sanitizer suite. Python tests
 cover both receiver handoff paths and refusal to reset a failed passthrough phase.
 
-## Console preview and capture recovery (2026-09-24)
+### Console preview and capture recovery (2026-09-24)
 
 On the same CachyOS/7.2.6 GC573 and PS5, passthrough mode had stopped at a
 phase-7 unsupported-format preflight after a console mode change. The return
@@ -250,7 +364,7 @@ of both launchers, and the narrowly permitted mode-rejection recovery. The app
 requires no root privileges, encoder or OBS process. It does not start a call
 or broadcast. Simultaneous 1440p120 HDMI OUT plus 1080p60 capture remains pending.
 
-## Scaled capture implementation (0.45.0, 2026-09-24)
+### Scaled capture implementation (0.45.0, 2026-09-24)
 
 On the same CachyOS 7.2.6-1-cachyos machine, with PS5 RGB8 1920×1080 at approximately
 59.944 Hz and PCIe Gen2 x2:
@@ -283,7 +397,7 @@ sanitizer suite and 46 Python tests passed. Boot mode is saved as `scaled` on
 the test machine, but an actual reboot of this release has not been performed.
 
 
-## 1440p scaled capture and negotiation recovery (0.45.1, 2026-09-24)
+### 1440p scaled capture and negotiation recovery (0.45.1, 2026-09-24)
 
 Test platform: PS5 with HDCP disabled, GC573 FPGA `20201015`, board `57300102`,
 CachyOS `7.2.6-1-cachyos`, PCIe Gen2 x2. The live source was RGB8
@@ -325,7 +439,7 @@ kernel-header build. The restored live preview exceeded 9,500 error-free frames
 while receiving nonzero PCM. Physical 120 Hz gameplay remains untested.
 
 
-## PS5 120 Hz transition failure and continuation (0.45.2, 2026-09-24)
+### PS5 120 Hz transition failure and continuation (0.45.2, 2026-09-24)
 
 The user reported that 120 Hz did not work. The stopped 0.45.1 worker had
 external_error=-67, external_video_phase=8 and last_reg=0x03 with a completed
@@ -351,7 +465,7 @@ not yet been supplied after this patch; successful 120 Hz capture and transition
 remain unverified.
 
 
-## Missed I2C busy interval (0.45.3, 2026-09-24)
+### Missed I2C busy interval (0.45.3, 2026-09-24)
 
 While observing 0.45.2 at 1440p59.94, a read-only link snapshot stopped with
 -ETIMEDOUT at address 0x38, register 0x55. The saved transaction had initial,
@@ -370,7 +484,7 @@ nonzero audio and saved RGB. The early sample now observes 0 followed by DONE 4.
 Actual 1440p120 input and 60↔120 transitions still need a live retest.
 
 
-## Live PS5 1440p120 confirmation (0.45.3, 2026-09-24)
+### Live PS5 1440p120 confirmation (0.45.3, 2026-09-24)
 
 The user subsequently confirmed that 120 Hz works. A read-only trace captured
 the source switching from 2560×1440 at 59.944 Hz to 119.889 Hz. Both TX paths
@@ -391,7 +505,7 @@ Repeated transitions in both directions, cold boot at 120 Hz, physical hotplug,
 output audio, channel order and content-relative A/V sync remain separate checks.
 
 
-## Native 1440p capture on Gen2 ×4 (0.46.0, 2026-09-25)
+### Native 1440p capture on Gen2 ×4 (0.46.0, 2026-09-25)
 
 The card now negotiates 5.0 GT/s ×4, and the kernel's upstream bandwidth helper
 reports 16000 Mb/s. V4L2 exposes 2560×1440 BGR24, a 7680-byte stride,
@@ -432,7 +546,7 @@ suite and three kernel builds passed after this adjustment. The native-capture
 code commit passed GitHub Actions tests and its Ubuntu header build.
 
 
-## Native capture timer correction (0.46.1, 2026-09-25)
+### Native capture timer correction (0.46.1, 2026-09-25)
 
 The four-slot 0.46.0 queue also reproduced the reported 60 fps limit with actual
 119.889 Hz HDMI input. A direct 600-frame V4L2 test with Preview closed delivered
@@ -467,7 +581,7 @@ and W=1 builds for 7.2.6-1-cachyos, 7.2.3-1-cachyos and
 6.18.52-1-cachyos-lts passed. Only 7.2.6 was loaded.
 
 
-## Recovering the PS5 120 Hz transition (0.46.2, 2026-09-25)
+### Recovering the PS5 120 Hz transition (0.46.2, 2026-09-25)
 
 The user reported no signal with the PS5 requesting 1440p120. The upstream
 splitter receiver remained locked, but both transmitters were at 0x97 and the
@@ -499,7 +613,7 @@ All C sanitizer tests, 49 Python tests, shell checks and W=1 builds for
 7.2.6-1-cachyos, 7.2.3-1-cachyos and 6.18.52-1-cachyos-lts passed.
 
 
-## Reboot stopped before device registration (0.46.3, 2026-09-27)
+### Reboot stopped before device registration (0.46.3, 2026-09-27)
 
 On CachyOS 7.2.6-1-cachyos, the enabled system boot service failed at receiver
 identification with block_error=-16. The saved boot log and still-loaded
@@ -524,7 +638,7 @@ tests, shell checks and W=1 builds for 7.2.6-1-cachyos, 7.2.3-1-cachyos and
 has not been performed during this session.
 
 
-## Display-status error interrupted capture (0.46.4, 2026-10-01)
+### Display-status error interrupted capture (0.46.4, 2026-10-01)
 
 On CachyOS 7.2.8-1-cachyos, 0.46.3 loaded at boot but later stopped at combined
 phase 3 with error -5. FPGA input remained 2560x1440 at 59.955 Hz, and both

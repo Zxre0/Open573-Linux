@@ -7,9 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y build-essential clang llvm linux-headers-generic python3
+      # gc573d needs no kernel headers: a C compiler, make, pkg-config and
+      # the PipeWire client headers. shellcheck is used when present.
+      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libpipewire-0.3-dev python3 shellcheck
       - run: tools/test.sh
-      - name: Compile against installed distribution headers
-        run: |
-          headers=$(find /usr/src -maxdepth 1 -type d -name 'linux-headers-*-generic' | sort -V | tail -1)
-          tools/build.sh "${headers##*/linux-headers-}"
